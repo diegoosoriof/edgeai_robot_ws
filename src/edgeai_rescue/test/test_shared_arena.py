@@ -53,3 +53,24 @@ def test_prepared_map_matches_shared_world_and_rescue_slots_are_safe(tmp_path):
     assert not polygons_overlap(*(polygon_at(pose, footprint) for pose in starts), clearance=.08)
     for target in config['targets'].values():
         validate_goals(target, grid, footprint)
+
+
+def test_executor_slots_staging_and_extra_robot_starts_are_safe(tmp_path):
+    from edgeai_rescue.geometry import staging_poses, target_slots
+    data, metadata = generate(ARENA / 'worlds/rescue_arena.sdf', ARENA / 'models', tmp_path / 'map')
+    grid = OccupancyGrid(data, metadata['resolution'], metadata['origin'])
+    _, footprint = describe_robot(ARENA / 'urdf/edgeai_robot_real.urdf.xacro', 'robot1')
+    config = load_mission_config(PACKAGE / 'config/mission.yaml', ARENA, num_robots=4)
+    assert list(config['robots']) == ['robot1', 'robot2', 'robot3', 'robot4']
+    starts = [Pose2D(**pose) for pose in config['robots'].values()]
+    for index, pose in enumerate(starts):
+        assert grid.pose_is_free(pose, footprint, padding=.015)
+        for other in starts[index+1:]:
+            assert not polygons_overlap(polygon_at(pose, footprint), polygon_at(other, footprint), clearance=.08)
+    assert list(load_mission_config(PACKAGE / 'config/mission.yaml', ARENA, num_robots=1)['robots']) == ['robot1']
+    for target in config['targets'].values():
+        slots = target_slots(target)
+        assert len(slots) == (2 if target['type'] == 'cooperative_rescue' else 1)
+        for pose in staging_poses(target, grid, footprint, margin=.3):
+            assert np.hypot(pose[0]-target['center'][0], pose[1]-target['center'][1]) >= target['radius']+.29
+            assert grid.pose_is_free(Pose2D(*pose), footprint, padding=.03)

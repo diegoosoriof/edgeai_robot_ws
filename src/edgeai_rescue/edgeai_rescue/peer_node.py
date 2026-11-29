@@ -42,16 +42,18 @@ class PeerNode(Node):
             self.locks[robot].publish(Bool(data=not healthy))
             if not healthy:
                 self.stops[robot].publish(Twist())
-            if not all(name in poses for name in self.config['robots']):
+            peers = [name for name in self.config['robots'] if name != robot]
+            if not peers or not all(name in poses for name in self.config['robots']):
                 continue
-            other = next(name for name in self.config['robots'] if name != robot)
-            peer = poses[other]
-            vertices = polygon_at(Pose2D(peer['x'], peer['y'], peer['yaw']), self.footprint, padding=.02)
-            points = perimeter_points(vertices)
+            # Every other robot's padded footprint perimeter, as one cloud.
+            points = np.vstack([
+                perimeter_points(polygon_at(Pose2D(poses[name]['x'], poses[name]['y'], poses[name]['yaw']),
+                                            self.footprint, padding=.02))
+                for name in peers])
             xyz = np.column_stack([points, np.full(len(points), .1)]).astype('<f4')
             message = PointCloud2()
             message.header.frame_id = self.config['map_frame']
-            stamp = min(poses[robot]['tf_stamp'], peer['tf_stamp'])
+            stamp = min(poses[name]['tf_stamp'] for name in [robot, *peers])
             message.header.stamp.sec = int(stamp)
             message.header.stamp.nanosec = int((stamp-int(stamp))*1e9)
             message.height, message.width, message.point_step, message.row_step = 1, len(xyz), 12, 12*len(xyz)

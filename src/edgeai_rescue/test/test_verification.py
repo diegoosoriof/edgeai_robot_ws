@@ -90,3 +90,22 @@ def test_clock_reset_clears_previously_completed_rescues():
     result = sample(verifier, 1., positions)
     assert result['epoch'] == 1
     assert not result['targets']['S1']['completed']
+
+
+def test_executor_activation_verifies_several_targets_with_assigned_robots():
+    verifier = RescueVerifier(CONFIG)
+    # robot1 holds S1 while robot2 waits; C1 is active with the pair.
+    verifier.set_active({'S1': ['robot1'], 'C1': ['robot1', 'robot2']})
+    assert verifier.active == 'S1'
+    for tick in range(1, 22):  # Zero timestamps are never valid observations.
+        result = sample(verifier, tick/2, {'robot1': (1.4, 4.1), 'robot2': (4.5, 1.4)})
+    assert result['targets']['S1']['completed'] and result['active_targets']['S1'] == ['robot1']
+    assert not result['targets']['C1']['eligible']
+    # A cooperative rescue needs two different robots, even if one name is repeated.
+    verifier.set_active({'C1': ['robot2', 'robot2']})
+    result = sample(verifier, 11., {'robot1': (1.4, 4.1), 'robot2': (4.5, 1.4)})
+    assert not result['targets']['C1']['eligible']
+    verifier.set_active({'C1': ['robot2', 'robot1']})
+    for tick in range(23, 44):
+        result = sample(verifier, tick/2, {'robot1': (3.8, 1.4), 'robot2': (4.5, 1.4)})
+    assert result['targets']['C1']['completed'] and result['targets']['S1']['completed']

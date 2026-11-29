@@ -27,9 +27,10 @@ def launch_part2(context, share, description_share):
         return LaunchConfiguration(name).perform(context)
 
     config_path = Path(value('config_file')).expanduser().resolve()
-    config = load_mission_config(config_path, description_share)
-    if set(config['robots']) != {'robot1', 'robot2'}:
-        raise ValueError('Part 2 requires robot1 and robot2')
+    mode, num_robots = value('mission_mode'), int(value('num_robots'))
+    config = load_mission_config(config_path, description_share, num_robots)
+    if mode == 'fsm' and set(config['robots']) != {'robot1', 'robot2'}:
+        raise ValueError('The hardcoded FSM requires exactly robot1 and robot2; use mission_mode:=llm')
     temporary = tempfile.TemporaryDirectory(prefix='edgeai_part2_')
     temporary_path = Path(temporary.name)
     map_yaml = resolve_map(value('map_yaml'), value('map_image'), temporary_path/'map.yaml')
@@ -104,15 +105,27 @@ def launch_part2(context, share, description_share):
                 'autostart': True, 'bond_timeout': 5.,
                 'node_names': ['amcl', 'controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'collision_monitor'],
             }]))
-    settings = [common, {'config_file': str(config_path), 'evidence_dir': str(evidence),
+    settings = [common, {'config_file': str(config_path), 'evidence_dir': str(evidence), 'num_robots': num_robots,
                          'footprint': flat_footprint, 'control_offset_x': control_offset}]
+    if mode == 'fsm':
+        mission = [Node(package='edgeai_rescue', executable='mission', name='rescue_mission', output='screen',
+                        parameters=settings+[
+                            {'autostart_mission': value('autostart_mission').lower() == 'true',
+                             'elapsed_before_part2': float(value('elapsed_before_part2')),
+                             'initial_scan_angle': float(value('initial_scan_angle'))}])]
+    else:
+        executor = {'time_budget': float(value('time_budget'))} if value('time_budget') else {}
+        mission = [
+            Node(package='edgeai_rescue', executable='task_executor', name='rescue_task_executor',
+                 output='screen', parameters=settings+[executor]),
+            Node(package='edgeai_rescue', executable='llm_planner', name='rescue_llm_planner', output='screen',
+                 condition=IfCondition(LaunchConfiguration('enable_llm')),
+                 parameters=settings+[{'api_base': value('llm_api_base'), 'model': value('llm_model')}]),
+        ]
     actions.extend([
         Node(package='edgeai_rescue', executable='verifier', name='rescue_verifier', output='screen', parameters=settings),
         Node(package='edgeai_rescue', executable='peer_obstacles', name='rescue_peer_obstacles', output='screen', parameters=settings),
-        Node(package='edgeai_rescue', executable='mission', name='rescue_mission', output='screen', parameters=settings+[
-            {'autostart_mission': value('autostart_mission').lower() == 'true',
-             'elapsed_before_part2': float(value('elapsed_before_part2')),
-             'initial_scan_angle': float(value('initial_scan_angle'))}]),
+        *mission,
         Node(package='rviz2', executable='rviz2', name='rescue_part2_rviz', output='screen', parameters=[common],
              condition=IfCondition(LaunchConfiguration('enable_rviz')),
              arguments=['-d', str(share/'rviz/rescue_part2.rviz')]),
@@ -129,6 +142,16 @@ def generate_launch_description():
         DeclareLaunchArgument('config_file', default_value=str(share/'config/mission.yaml')),
         DeclareLaunchArgument('evidence_dir', default_value='runs/part2'),
         DeclareLaunchArgument('autostart_mission', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'llm'],
+                              description='fsm: hardcoded S1/C1 mission; llm: LLM planner + task executor'),
+        DeclareLaunchArgument('num_robots', default_value='2', choices=['1', '2', '3', '4'],
+                              description='Robots to spawn and coordinate (llm mode); fsm needs 2'),
+        DeclareLaunchArgument('llm_api_base', default_value='http://localhost:8000/v1',
+                              description='OpenAI-compatible endpoint of the LLM on the GPU edge node'),
+        DeclareLaunchArgument('llm_model', default_value='', description='Model name; empty selects the first served model'),
+        DeclareLaunchArgument('enable_llm', default_value='true', choices=['true', 'false'],
+                              description='false: publish plans on /rescue/mission_plan yourself'),
+        DeclareLaunchArgument('time_budget', default_value='', description='Executor mission time limit, seconds'),
         DeclareLaunchArgument('elapsed_before_part2', default_value='0.0', description='Seconds already used by Part 1 and transition'),
         DeclareLaunchArgument('initial_scan_angle', default_value='0.0', description='Optional Nav2 collision-checked scan; maximum 0.5 rad'),
         DeclareLaunchArgument('enable_rviz', default_value='true'),

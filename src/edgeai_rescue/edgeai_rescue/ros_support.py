@@ -47,7 +47,10 @@ def load_config(node):
     from ament_index_python.packages import get_package_share_directory
     default = str(Path(get_package_share_directory('edgeai_rescue'))/'config/mission.yaml')
     node.declare_parameter('config_file', default)
-    return load_mission_config(node.get_parameter('config_file').value)
+    # 0 keeps the robots listed in the mission/arena configuration.
+    node.declare_parameter('num_robots', 0)
+    return load_mission_config(node.get_parameter('config_file').value,
+                               num_robots=node.get_parameter('num_robots').value or None)
 
 
 def steady_timer(node, period, callback):

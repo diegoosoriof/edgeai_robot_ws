@@ -1,6 +1,15 @@
 map_frame: map
 # Robot starts and target IDs/centers/radii/holds come from
 # edgeai_robot_description/config/rescue_{robots,targets}.yaml.
+# Extra start poses, used only when num_robots exceeds the shared arena robots.
+additional_robots:
+  robot3: {x: 0.45, y: 1.15, yaw: 1.570796326795}
+  robot4: {x: 1.00, y: 1.35, yaw: 1.570796326795}
+# `robots`/`goals` are the fixed assignments of the hardcoded FSM (mission_mode:=fsm).
+# The task executor (mission_mode:=llm) allocates robots itself and uses robot-independent
+# rescue slots: optional `slots: [[x, y, yaw], ...]` (one per normal target, two per
+# cooperative target), otherwise the `goals` poses. Optional `staging: [[x, y, yaw], ...]`
+# overrides the automatically computed wait poses outside the rescue radius.
 targets:
   S1:
     robots: [robot2]
@@ -34,3 +43,16 @@ localization:
 # Optional collision-checked Nav2 Spin, performed sequentially after initialization.
 initial_scan_angle: 0.0
 s1_departure_distance: 0.4
+# Task executor for the LLM-guided mission (mission_mode:=llm). Simulation seconds.
+executor:
+  time_budget: 0.0            # Mission time limit; 0 disables it.
+  ready_timeout: 90.0         # Navigation/localization readiness before the plan fails.
+  navigation_timeout: 150.0   # Per navigation leg.
+  position_timeout: 6.0       # Arrived in the slot but outside the radius: re-approach.
+  departure_distance: 0.4     # Collision-checked BackUp after a completed rescue; 0 disables.
+  staging_margin: 0.3         # Wait-pose clearance beyond the rescue radius, metres.
+  nominal_speed: 0.25         # Mean speed for travel-time estimates, m/s.
+  leg_overhead: 4.0           # Fixed time per navigation leg (turning, acceleration).
+  max_task_attempts: 3        # Navigation failures before a task is declared failed.
+  max_robot_failures: 3       # Consecutive failures before a robot is withdrawn.
+  planning_time: 1.0          # Wall-clock budget of the allocation search, seconds.

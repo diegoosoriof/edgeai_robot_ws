@@ -98,3 +98,52 @@ def validate_goals(target, grid, footprint):
             if polygons_overlap(polygon_at(first, footprint), polygon_at(second, footprint), clearance=.08):
                 raise ValueError('Cooperative goal footprints do not have enough separation')
     return goals
+
+
+def target_slots(target):
+    """Robot-independent rescue poses: explicit `slots`, else the FSM `goals` poses."""
+    slots = target.get('slots') or list((target.get('goals') or {}).values())
+    needed = 2 if target.get('type') == 'cooperative_rescue' else 1
+    if len(slots) < needed:
+        raise ValueError(f'Target {target.get("id")} needs {needed} rescue slot(s)')
+    return [list(map(float, slot)) for slot in slots]
+
+
+def staging_poses(target, grid=None, footprint=None, margin=.3, padding=.03):
+    """Wait poses outside the rescue radius, one per slot, facing the slot.
+
+    A robot waits here while its task prerequisites are incomplete, so it never
+    enters the rescue radius early. Each candidate lies on the ray from the
+    target centre through the slot; when that pose collides with the map, the
+    ray is rotated in growing steps around the centre and the clearance is
+    increased. Without a map, the direct pose is returned.
+    """
+    if target.get('staging'):
+        return [list(map(float, pose)) for pose in target['staging']]
+    center = np.asarray(target['center'], dtype=float)
+    chosen = []
+    for slot in target_slots(target):
+        offset = np.asarray(slot[:2])-center
+        base = math.atan2(offset[1], offset[0]) if np.linalg.norm(offset) > 1e-3 else slot[2]+math.pi
+        candidates = []
+        for extra in (0., .15, .3, .5):
+            for step in range(0, 13):
+                for sign in ((1,) if step == 0 else (1, -1)):
+                    angle = base+sign*math.radians(15*step)
+                    distance = target['radius']+margin+extra
+                    x, y = center+distance*np.array([math.cos(angle), math.sin(angle)])
+                    # Face the slot so entering is a short forward motion.
+                    candidates.append(Pose2D(x, y, math.atan2(slot[1]-y, slot[0]-x)))
+        pose = candidates[0]
+        if grid is not None and footprint is not None:
+            for candidate in candidates:
+                if not grid.pose_is_free(candidate, footprint, padding) or any(
+                        polygons_overlap(polygon_at(candidate, footprint), polygon_at(other, footprint),
+                                         clearance=.08) for other in chosen):
+                    continue
+                pose = candidate
+                break
+            else:
+                raise ValueError(f'No collision-free staging pose for target {target.get("id")}')
+        chosen.append(pose)
+    return [[float(pose.x), float(pose.y), float(pose.yaw)] for pose in chosen]

@@ -114,6 +114,27 @@ class Navigation:
         goal.pose = pose_message(values, self.node.get_clock().now().to_msg())
         self.jobs[robot] = self.send(self.clients[robot], goal)
 
+    def navigate_pose(self, robot, values):
+        """NavigateToPose to a map-frame [x, y, yaw] given for base_footprint."""
+        goal = NavigateToPose.Goal()
+        goal.pose = pose_message(shift_pose(values, self.control_offset), self.node.get_clock().now().to_msg())
+        self.jobs[robot] = self.send(self.clients[robot], goal)
+
+    def backup(self, robot, distance, speed=.1):
+        goal = BackUp.Goal()
+        goal.target.x = float(distance)
+        goal.speed = float(speed)
+        goal.time_allowance.sec = int(distance/speed)+6
+        self.jobs[robot] = self.send(self.backups[robot], goal)
+
+    def cancel(self, robot):
+        """Cancel one robot's navigation job, leaving the others running."""
+        job = self.jobs.get(robot)
+        if job is not None:
+            job.cancel_requested = True
+            if job.handle and job.status == 'ACTIVE':
+                job.handle.cancel_goal_async()
+
     def spin(self, robot):
         goal = Spin.Goal()
         goal.target_yaw = float(self.config['initial_scan_angle'])

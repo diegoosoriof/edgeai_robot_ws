@@ -38,7 +38,14 @@ class VerifierNode(Node):
         if request['run_id'] != self.run_id:
             self.verifier.reset()
             self.run_id, self.announced = request['run_id'], set()
-        self.verifier.activate(request['target'])
+        try:
+            if 'active' in request:
+                # Task executor: several targets, each with its assigned robots.
+                self.verifier.set_active(request['active'])
+            else:
+                self.verifier.activate(request['target'])
+        except ValueError as error:
+            self.get_logger().error(f'Rejected rescue activation: {error}')
 
     def tick(self):
         now = self.get_clock().now().nanoseconds*1e-9
@@ -72,9 +79,9 @@ class VerifierNode(Node):
                 (self.evidence.path/'verification_summary.json').write_text(json.dumps(summary, indent=2)+'\n')
         if self.last_log is None or now < self.last_log or now-self.last_log >= 1.:
             self.last_log = now
-            current = result['targets'].get(self.verifier.active)
-            if current:
-                self.get_logger().info(f"sim={now:.3f} {self.verifier.active}: distances={current['distances']}, "
+            for name in self.verifier.active_set:
+                current = result['targets'][name]
+                self.get_logger().info(f"sim={now:.3f} {name}: distances={current['distances']}, "
                                        f"hold={current['held_seconds']:.2f}s, eligible={current['eligible']}")
         self.last_sample = now
 
@@ -90,7 +97,7 @@ class VerifierNode(Node):
             circle.color.a = .9
             if check['completed']:
                 circle.color.g = 1.
-            elif name == 'S1':
+            elif target.get('type') != 'cooperative_rescue':
                 circle.color.r = 1.
             else:
                 circle.color.b = 1.
@@ -114,7 +121,8 @@ class VerifierNode(Node):
             label.pose.position.x, label.pose.position.y, label.pose.position.z = x, y, .7
             label.pose.orientation.w = 1.
             label.scale.z, label.color.a = .13, 1.
-            label.text = f"{name}: {'COMPLETE' if check['completed'] else f'{check["held_seconds"]:.1f}/10 s'}"
+            label.text = (f"{name}: COMPLETE" if check['completed']
+                          else f"{name}: {check['held_seconds']:.1f}/{target['hold_seconds']:g} s")
             array.markers.append(label)
         text = Marker()
         text.header.frame_id = self.config['map_frame']
@@ -122,7 +130,8 @@ class VerifierNode(Node):
         text.pose.position.x, text.pose.position.y, text.pose.position.z = 2.5, 5.35, .4
         text.pose.orientation.w = 1.
         text.scale.z, text.color.r, text.color.g, text.color.b, text.color.a = .18, 1., 1., 1., 1.
-        text.text = f'{self.state}\nS1: {result["targets"]["S1"]["held_seconds"]:.1f}s  C1: {result["targets"]["C1"]["held_seconds"]:.1f}s'
+        text.text = self.state+'\n'+'  '.join(f'{name}: {check["held_seconds"]:.1f}s'
+                                               for name, check in result['targets'].items())
         array.markers.append(text)
         return array
 
