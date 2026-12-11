@@ -18,7 +18,8 @@ class PeerNode(Node):
         super().__init__('rescue_peer_obstacles')
         self.config = load_config(self)
         self.declare_parameter('footprint', [-.23, -.17, .20, -.17, .20, .17, -.23, .17])
-        self.footprint = np.asarray(self.get_parameter('footprint').value).reshape(-1, 2)
+        footprint = np.asarray(self.get_parameter('footprint').value).reshape(-1, 2)
+        self.perimeter = perimeter_points(polygon_at(Pose2D(0., 0., 0.), footprint, padding=.02))
         self.status, self.progress = {}, {}
         self.clouds, self.locks, self.stops = {}, {}, {}
         for robot in self.config['robots']:
@@ -38,22 +39,22 @@ class PeerNode(Node):
                    and all(localized.get(robot, False) for robot in self.config['robots'])
                    and 0 <= now-self.progress.get('time', -1e6) < .5)
         poses = self.status.get('poses', {})
-        for robot in self.config['robots']:
+        points_by_robot = {}
+        if len(self.clouds) > 1 and self.clouds.keys() <= poses.keys():
+            for name in self.clouds:
+                pose = poses[name]
+                points_by_robot[name] = polygon_at(Pose2D(pose['x'], pose['y'], pose['yaw']), self.perimeter)
+            stamp = min(poses[name]['tf_stamp'] for name in self.clouds)
+        for robot in self.clouds:
             self.locks[robot].publish(Bool(data=not healthy))
             if not healthy:
                 self.stops[robot].publish(Twist())
-            peers = [name for name in self.config['robots'] if name != robot]
-            if not peers or not all(name in poses for name in self.config['robots']):
+            if not points_by_robot:
                 continue
-            # Every other robot's padded footprint perimeter, as one cloud.
-            points = np.vstack([
-                perimeter_points(polygon_at(Pose2D(poses[name]['x'], poses[name]['y'], poses[name]['yaw']),
-                                            self.footprint, padding=.02))
-                for name in peers])
+            points = np.vstack([points for peer, points in points_by_robot.items() if peer != robot])
             xyz = np.column_stack([points, np.full(len(points), .1)]).astype('<f4')
             message = PointCloud2()
             message.header.frame_id = self.config['map_frame']
-            stamp = min(poses[name]['tf_stamp'] for name in [robot, *peers])
             message.header.stamp.sec = int(stamp)
             message.header.stamp.nanosec = int((stamp-int(stamp))*1e9)
             message.height, message.width, message.point_step, message.row_step = 1, len(xyz), 12, 12*len(xyz)

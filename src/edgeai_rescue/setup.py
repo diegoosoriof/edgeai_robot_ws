@@ -23,6 +23,7 @@ setup(
         'task_executor = edgeai_rescue.executor_node:main',
         'llm_planner = edgeai_rescue.llm_node:main',
         'verifier = edgeai_rescue.verifier_node:main',
+        'traffic = edgeai_rescue.traffic_node:main',
         'peer_obstacles = edgeai_rescue.peer_node:main',
         'generate_reference_map = edgeai_rescue.reference_map:main',
     ]},

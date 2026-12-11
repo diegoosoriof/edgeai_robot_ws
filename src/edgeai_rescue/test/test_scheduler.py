@@ -122,3 +122,12 @@ def test_travel_model_follows_corridors_on_the_reference_map():
     straight = math.dist(start, goal)
     assert model.distance(start, goal) > straight+2.
     assert math.isclose(model.distance(start, (1.5, 0.65)), .5, abs_tol=.1)
+
+
+def test_retry_history_is_slot_specific_and_fixed_assignments_stay_committed():
+    tasks = dict([task('pair', 0., 0., kind='cooperative')])
+    robots = [RobotSpec('left', (-.3, 0.), 0.), RobotSpec('right', (.3, 0.), 0.)]
+    preferred = {'left': 0, 'right': 1}
+    tasks['pair'].failed_legs[('left', 0)] = 1
+    assert plan_schedule(tasks, robots, TRAVEL, 0.).by_task()['pair'].robots == {'right': 0, 'left': 1}
+    assert plan_schedule(tasks, robots, TRAVEL, 0., fixed={'pair': preferred}).by_task()['pair'].robots == preferred

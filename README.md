@@ -63,10 +63,9 @@ The authoritative arena resources are in `src/edgeai_robot_description/`:
 | `urdf/edgeai_robot_real.urdf.xacro` | Robot geometry and sensors in both parts |
 | `config/rescue_simulation_dds.xml` | ROS communication for all entry scripts |
 
-The arena spans x/y = 0–5 m; +X is east and +Y is north. The start area is
-x = 0–1.4 m, y = 0–1.0 m. Robot1 starts at (0.45, 0.45) and robot2 at
-(1.00, 0.65), both facing north. Exact starts are team choices permitted by the
-brief; both footprints fit without touching walls or one another.
+The arena spans 0–5 m on each axis. The start strip covers x = 0–2.7 m
+and y = 0–1 m at the bottom left. Robots 1 through 4 line up at x = 0.45,
+1.10, 1.75 and 2.40 m. All start at y = 0.50 m facing north (+Y).
 
 | Target | ArUco ID | Center (m) | Printed face | Rescue condition |
 | --- | --- | --- | --- | --- |
@@ -158,18 +157,20 @@ midterm allows 13 minutes combined, plus 2 minutes of verification; the roughly
 6/7 minute split is guidance. Keep a single external stopwatch from the start of
 Part 1 through the transition and Part 2. The launch argument supplies the
 already-used portion of the 780-second budget; it does not automatically read
-Part 1's timing file or measure the switch. Part 2's FSM counts simulation time
-from mission initialization. Pauses and startup/transition overhead must also be
-accounted for on the external timer. `elapsed_before_part2:=0.0` is for independent
-Part 2 testing.
+Part 1's timing file or measure the switch. Part 2 uses simulation time for its
+mission budget. Count pauses and startup or transition overhead on the external
+timer. Use `elapsed_before_part2:=0.0` for independent Part 2 testing.
 
-Part 2 starts two robots, a shared prepared `/map`, separate AMCL/Nav2 stacks,
-peer obstacle handling, collision monitors, the mission FSM, verifier and RViz.
-Robot2 goes to S1 while robot1 goes toward its C1 slot. After S1's verified hold,
-robot2 uses Nav2's collision-checked backup and then navigates to C1. Rescue
-completion comes from distance/continuous-time checks, independently of Nav2's
-success result. Leaving the radius or losing fresh localization resets an
-unfinished hold; C1 requires both robots at the same time.
+Running `./start_part2.sh` starts the four-robot S1/C1 rescue in RViz. The
+existing task executor assigns one robot to S1 and two to C1. Available robots
+can stage for C1 during S1's hold. The verifier requires ten continuous
+simulation seconds at S1 and ten with both assigned robots inside C1 together.
+Unassigned robots stay parked and remain visible to the navigation stacks.
+
+Use `./start_part2.sh num_robots:=2` for the original fixed assignments.
+Robot2 rescues S1 while robot1 heads toward C1, then robot2 joins robot1.
+Both fleet sizes use the shared occupancy map, per-robot AMCL/Nav2, traffic
+reservations and collision monitors.
 
 The same URDF supplies geometry in both parts. Part 2 adds a wheel-axle
 `drive_frame` in memory for Nav2 control, disables its unused RGB-D stream, and
@@ -182,8 +183,10 @@ Useful options:
 ./start_part2.sh autostart_mission:=false
 # Use a different team-prepared, arena-aligned map:
 ./start_part2.sh map_yaml:=/absolute/path/map.yaml
-# Headless (also supported by start_part1.sh):
-./start_part2.sh enable_rviz:=false gz_args:='-r -s --headless-rendering'
+# Open the Gazebo viewer alongside RViz:
+./start_part2.sh gz_args:=-r
+# Run with both viewer windows closed:
+./start_part2.sh enable_rviz:=false
 ```
 
 In an activated terminal:
@@ -196,13 +199,12 @@ ros2 topic echo /rescue/progress
 ros2 service call /rescue/stop std_srvs/srv/Trigger '{}'
 ```
 
-Evidence goes to `runs/part2/run_<UTC timestamp>_<id>/`: `mission_events.jsonl`,
-`mission_summary.json`, `verification.jsonl`, `verification_summary.json`, the
-resolved mission configuration and map metadata. Verification logs contain robot
-poses, target distances, continuous hold durations and completion flags. These
-are AMCL/TF estimates; **physical collision status is not recorded by this
-verifier**. Observe Gazebo for contact and complete a full run before claiming a
-collision-free demonstration.
+Each run under `runs/part2/` records the resolved configuration, map metadata,
+traffic changes and verification samples. Fleet runs also record executor events;
+the fixed two-robot mission records FSM events instead. Completed missions write
+summaries. The verification samples contain robot poses, target distances and
+continuous hold durations. These are AMCL/TF estimates and do **not** record
+physical contact.
 
 Part 2's prepared map is generated offline from the shared arena collision
 geometry. Its resolution is 0.025 m and origin is (−0.25, −0.25); its `map` frame
@@ -218,7 +220,84 @@ pixi run colcon build --symlink-install
 Mission assignments/goals and tuning:
 [Part 2 configuration](src/edgeai_rescue/config/mission.yaml),
 [Nav2 configuration](src/edgeai_rescue/config/nav2.yaml),
-[package guide](src/edgeai_rescue/README.md).
+[package guide](src/edgeai_rescue/README.md), and
+[multi-agent change notes](diego.md).
+
+### Randomized four-robot missions
+
+From the workspace root, replay a generated arena with RViz:
+
+```bash
+./start_part2.sh scenario_seed:=102 num_robots:=4
+```
+
+The integer seed selects obstacle geometry, S1 and C1 stands and approach
+poses, and all four robot positions and headings. This option generates both
+the Gazebo world and the Nav2 map. Without it, Part 2 uses the usual arena
+and start row. Traffic settings and hold times come from the mission config.
+
+To test eight layouts twice each through the normal rescue stack:
+
+```bash
+source setup_workspace.bash
+python scripts/test_part2_scenarios.py --seeds 101 102 103 104 105 106 107 108 --repeats 2
+```
+
+The runner uses ROS domain 87 and a separate Gazebo partition for each trial.
+It runs serially with the viewers closed and writes incremental results to
+`runs/part2_scenarios/<batch>/results.json`. Every trial keeps its launch log,
+executor and verifier evidence, and a `scenario/` folder containing the SDF,
+map YAML/PGM and resolved mission. A pass requires all four localized starts,
+both verified rescues, and zero overlapping robot footprints in the localized
+samples. A seed reproduces the inputs. Scheduling, AMCL and physics may differ
+between repetitions.
+
+### Multi-robot right of way
+
+Part 2 assigns right of way from the highest-first `traffic.priority_order` in
+[mission.yaml](src/edgeai_rescue/config/mission.yaml). The defaults are robot1,
+robot2, robot3, robot4. Edit the order before launching to change who goes first.
+
+The coordinator checks the **entire requested lookahead**. If any rectangle
+touches another robot's body or a higher-priority grant, the robot stops
+without turning. It resumes the same route from its current waypoint after
+three clear updates. The rest of the global route does not reserve space.
+
+In RViz, **Reservation rectangles (debug)** shows the grants, not every box
+requested. The first conflicting box and all boxes after it are omitted.
+Green means the robot can move; orange shows the safe prefix of a waiting
+robot. A dark-orange outline marks its body even when it has no grant. The
+robot label shows its temporary rank and the name of its blocker.
+
+Both robots need fresh wheel odometry confirming a standstill before a
+priority swap. `stall_seconds` controls the normal delay;
+`body_swap_seconds` can shorten it if a reservation reaches a robot's
+body. A swap must leave the promoted robot's full lookahead clear, and its
+initial escape must pass a live costmap check. Changing ranks cannot clear a
+physical obstruction.
+
+Set `navigation.cruise_speed` and the reservation size under `traffic` in
+[mission.yaml](src/edgeai_rescue/config/mission.yaml), then restart Part 2.
+The planner supports reverse arcs, and reservation rectangles follow the
+robot's heading in both forward and reverse. A traffic yield does not
+replan. The controller may request a new plan only after a persistent
+invalid route and a measured standstill, outside an active yield.
+
+Watch state changes in a second terminal or inspect `traffic_events.jsonl` in
+the run directory afterward.
+
+```bash
+source setup_workspace.bash
+ros2 topic echo /rescue/traffic
+```
+
+After building the workspace, run the policy, behavior-tree, and Gazebo tests with these commands.
+
+```bash
+python -m pytest -q src/edgeai_rescue/test/test_traffic.py
+colcon test --packages-select edgeai_traffic_bt
+EDGEAI_TRAFFIC_GAZEBO_TEST=1 python -m pytest -q src/edgeai_rescue/test/test_traffic_gazebo.py
+```
 
 ## Verification and limitations
 
@@ -239,9 +318,10 @@ python src/edgeai_robot_description/test/verify_rescue_arena.py \
   --output-dir /tmp/edgeai_arena_check
 ```
 
-That test moves/teleports only its own test robots to check sensors and marker
-visibility. It is not a scored autonomous run. There is currently no automated
-full Part 2 Gazebo mission test in this repository.
+That sensor test teleports only its own robots to check streams and marker
+visibility. The opt-in Part 2 Gazebo tests above instead run the autonomous
+mission and check rescue completion, traffic waits, and localized footprints.
+Neither test certifies physical contact or a scored demonstration.
 
 Part 1 wheel odometry may drift during collisions or slip; stop/reset a blocked
 run. Detecting both targets depends on autonomous coverage and camera approach
@@ -277,6 +357,8 @@ src/edgeai_robot_description/  Shared arena, stands, robot, starts and target sp
 src/edgeai_aruco/              Camera perception, marker registry, Part 1 adapters
 src/mrtsp_exploration_ros2/    Frontier exploration submodule
 src/edgeai_rescue/             Part 2 mission, localization/Nav2 config, prepared map
+src/edgeai_traffic_bt/         Nav2 behavior-tree gate for traffic waits and route resumption
+scripts/test_part2_scenarios.py  Repeatable seeded Part 2 simulation runner
 runs/part1/ / runs/part2/       Separate run evidence (not loaded by Part 1)
 docs/                          Arena references and midterm requirements review
 ```

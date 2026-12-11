@@ -9,6 +9,8 @@
       <AllowMulticast>false</AllowMulticast>
     </General>
     <Discovery>
+      <!-- Four independent Nav2 stacks plus simulator bridges and test clients. -->
+      <MaxAutoParticipantIndex>80</MaxAutoParticipantIndex>
       <Peers>
         <Peer Address="127.0.0.1"/>
       </Peers>

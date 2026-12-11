@@ -14,25 +14,31 @@ For an independent Part 2 test, omit it. Stop Part 1 before starting Part 2.
 All additional terminals use `source setup_workspace.bash`;
 `source setup_part2.bash` is a compatibility alias.
 
-This package owns the rescue logic, prepared map and Part 2 Nav2 tuning. It loads
-`edgeai_robot_description/worlds/rescue_arena.sdf` and that package's target models,
-start poses and target specifications. There are no separate Part 2 arena assets.
-The reference map generator uses the same collision geometry.
+This package owns the rescue logic, prepared map and Part 2 Nav2 tuning. The
+default mission loads the shared [arena and robot assets](../edgeai_robot_description/).
+The reference map is generated from that arena's collision geometry.
 
 ## Launch options and commands
 
+`./start_part2.sh` runs the S1 then C1 mission with four robots facing north
+in the bottom-left start strip. RViz shows all robot models and granted traffic
+paths. Gazebo runs in server mode. Use `num_robots:=3` for a smaller fleet or
+`num_robots:=2` for the original fixed two-robot FSM.
+
+- `scenario_seed:=301`: generate a repeatable world and matching map, with
+  different obstacles, targets and robot starts.
 - `map_yaml:=/path/map.yaml map_image:=/path/map.pgm`: use an aligned team-prepared
   map; the image override is optional.
 - `mission_mode:=llm num_robots:=1..4`: LLM planner and task executor instead of the
   hardcoded FSM; see [LLM-guided mission](#llm-guided-mission-task-2b).
-- `autostart_mission:=false`: prepare, then call `/rescue/start` (FSM mode).
+- `autostart_mission:=false`: prepare the standard mission, then call `/rescue/start`.
 - `elapsed_before_part2:=360.0`: account for prior task/transition time in the
   780-second budget. There is no automatic timer handoff; keep an external shared
   stopwatch, including any startup or pauses during the transition.
 - `evidence_dir:=/path/output`: output root, default `runs/part2`.
 - `initial_scan_angle:=0.35`: optional sequential collision-checked localization
   scans, disabled by default and limited to 0.5 rad.
-- `enable_rviz:=false gz_args:='-r -s --headless-rendering'`: no GUI.
+- `enable_rviz:=false` closes the RViz view. Use `gz_args:=-r` to open Gazebo's viewer.
 - `gz_partition:=name`: override the unique per-launch Gazebo partition.
 
 ```bash
@@ -102,12 +108,15 @@ it computes an allocation that minimizes the estimated makespan (`scheduler.py`)
 - Independent tasks run in parallel. A cooperative target gets two different robots;
   the first to arrive waits inside its slot.
 - A robot whose task still has running prerequisites drives to a **staging pose** outside
-  the rescue radius (`staging_margin`) and enters as soon as the verifier confirms the
-  prerequisites. No zone is held out of order. Staging poses are computed from the target
+  the rescue radius (`staging_margin`). It completes that approach before switching to the
+  final slot. A failed optional staging leg waits for the prerequisite and then tries the
+  final slot, preserving its teammate's route. No zone is held out of order. Staging poses are computed from the target
   centre, radius and slots, then collision-checked on the map. Optional `staging:`
   overrides them.
 - Tasks already dispatched keep their robots. After a navigation failure the task is
-  reallocated, possibly to another robot. After `max_task_attempts` the task fails and its
+  reallocated. Among eligible alternatives the scheduler prefers robot/slot pairs with
+  fewer failures on that task, then compares travel estimates. Rescue-slot retries wait `retry_wait` seconds
+  to give costmap updates time to arrive. After `max_task_attempts` the task fails and its
   dependants become infeasible. A robot is withdrawn after `max_robot_failures`
   consecutive failures.
 - After a rescue, the robots back up `departure_distance` (Nav2 collision-checked)
@@ -143,7 +152,8 @@ robots within 0.7 m simultaneously for 10 consecutive simulation seconds.
 Peer footprints enter both costmaps and Collision Monitor. Velocity locks stop
 robots on invalid localization, during holds, or while idle/failed.
 
-Nav2 tuning is in `config/nav2.yaml`. Footprints include the URDF's caster
+The Nav2 footprint margins are in the `navigation` section of `config/mission.yaml`.
+Planner and controller settings are in `config/nav2.yaml`. Footprints include the URDF's caster
 clearance. Part 2 adds a wheel-axle `drive_frame` to the shared URDF in memory;
 the original `base_footprint` remains the rescue-distance reference. The 8.75 cm
 offset is derived from the URDF, not added to the target coordinates.
@@ -155,11 +165,14 @@ clock jump clears verification and aborts the mission. Restart after a clock res
 RViz uses `map`; `/rescue/markers` shows rescue circles, centers and black target
 labels. These are predefined rescue goals, rather than camera detections.
 
-Evidence is written under a new `runs/part2/run_.../` directory:
-`verification.jsonl`, `verification_summary.json`, `mission_events.jsonl`,
-`mission_summary.json`, resolved mission config and map metadata. Distance and
-hold evidence uses AMCL/TF estimates, not Gazebo ground truth. Physical contact
-status is not recorded by this verifier.
+Each run under `runs/part2/` records the resolved mission, map metadata,
+verification samples and traffic changes. Fleet runs write
+`executor_events.jsonl` and a terminal executor summary; the fixed-pair FSM
+writes `mission_events.jsonl` and its own summary. Distance and hold evidence
+uses AMCL/TF estimates and does not record physical contact.
+
+See the [multi-agent change notes](../../diego.md) for traffic tuning, the
+meaning of RViz labels, and how to replay the same layout.
 
 ## Prepared map and checks
 
@@ -173,8 +186,7 @@ pixi run colcon build --symlink-install
 python -m pytest -q src/edgeai_rescue/test
 ```
 
-Tests check the FSM, continuous holds, shared configuration, map consistency,
-collision-free starts and separated in-radius rescue goals. A full autonomous
-Gazebo mission and collision evidence still need demonstration; no automated full
-Part 2 simulation test is currently included. See the
-[requirements review](../../docs/midterm_requirements_review.md).
+The default test run checks mission logic, geometry and the reservation policy.
+Set `EDGEAI_TRAFFIC_GAZEBO_TEST=1` to also run live Gazebo mission tests.
+The [requirements review](../../docs/midterm_requirements_review.md) explains
+what evidence to collect for a scored demonstration.

@@ -201,3 +201,85 @@ def test_time_budget_stops_the_mission_safely():
     executor, _ = run(RULEBOOK, ['robot1', 'robot2'], {'time_budget': 20.})
     assert executor.state == MissionState.FAILED and 'budget' in executor.reason
     assert not executor.moving_robots
+
+
+def test_traffic_wait_preserves_assignment_but_mission_budget_expires():
+    plan = validate_plan({'tasks': [{'id': 't1', 'target': 'T1'}]}, CATALOG, 1)
+    mission = MissionExecutor(plan, geometry(), ['robot1'], TravelModel(None),
+                              {'time_budget': 40., 'navigation_timeout': 5.}, STARTS)
+    world = World(['robot1'])
+    world.apply(1., mission.step(1., world.inputs(1.)))
+    assert 'robot1' in world.motion
+    for now in range(2, 41):
+        inputs = world.inputs(now)
+        inputs.traffic_waits = {'robot1'}
+        effects = mission.step(now, inputs)
+        assert not any(effect[0] in ('schedule', 'navigate', 'cancel') for effect in effects)
+    assert mission.robots['robot1'].failures == 0
+    mission.step(41., world.inputs(41.))
+    assert mission.state == MissionState.FAILED and 'time budget' in mission.reason
+
+
+def test_releasing_c1_preserves_an_active_staging_goal_until_arrival():
+    plan = validate_plan({'tasks': [{'id': 'solo', 'target': 'T1'},
+                                    {'id': 'pair', 'target': 'TC1', 'depends_on': ['solo']}]}, CATALOG, 2)
+    executor = MissionExecutor(plan, geometry(), ['robot1', 'robot2'], TravelModel(None), {}, STARTS)
+    executor.tasks['solo'].state = TaskState.COMPLETED
+    task = executor.tasks['pair']
+    task.state, task.robots = TaskState.DISPATCHED, {'robot1': 0, 'robot2': 1}
+    blue, orange = executor.robots['robot1'], executor.robots['robot2']
+    blue.task, blue.slot, blue.state = 'pair', 0, RobotState.TO_STAGING
+    orange.task, orange.slot, orange.state = 'pair', 1, RobotState.STAGED
+
+    executor.start_released_tasks(20.)
+    assert task.state == TaskState.ACTIVE and blue.state == RobotState.TO_STAGING
+    assert [e[1] for e in executor.effects if e[0] == 'navigate'] == ['robot2']
+    blue.state = RobotState.STAGED
+    executor.start_released_tasks(24.)
+    executor.start_released_tasks(24.1)
+    assert blue.state == RobotState.TO_SLOT and orange.state == RobotState.TO_SLOT
+    assert [e[1] for e in executor.effects if e[0] == 'navigate'] == ['robot2', 'robot1']
+
+
+def test_failed_staging_approach_preserves_peer_route_and_attempt_budget():
+    plan = validate_plan({'tasks': [{'id': 'solo', 'target': 'T1'},
+                                    {'id': 'pair', 'target': 'TC1', 'depends_on': ['solo']}]}, CATALOG, 2)
+    executor = MissionExecutor(plan, geometry(), ['robot1', 'robot2'], TravelModel(None), {}, STARTS)
+    task = executor.tasks['pair']
+    task.state, task.robots = TaskState.DISPATCHED, {'robot1': 0, 'robot2': 1}
+    blue, orange = executor.robots['robot1'], executor.robots['robot2']
+    blue.task, blue.slot, blue.state = 'pair', 0, RobotState.TO_STAGING
+    orange.task, orange.slot, orange.state = 'pair', 1, RobotState.TO_STAGING
+    executor.inputs = ExecutorInputs(navigation={'robot1': 'ACTIVE', 'robot2': 'FAILED'})
+    executor.update_navigation(10.)
+    executor.start_released_tasks(10.)
+    assert blue.state == RobotState.TO_STAGING and orange.state == RobotState.WAITING_FOR_SLOT
+    assert ('cancel', 'robot1') not in executor.effects and task.attempts == 0
+    executor.tasks['solo'].state = TaskState.COMPLETED
+    executor.start_released_tasks(12.)
+    assert blue.state == RobotState.TO_STAGING and orange.state == RobotState.TO_SLOT
+
+
+def test_failed_slot_retry_allows_a_costmap_refresh_before_redispatch():
+    plan = validate_plan({'tasks': [{'id': 'solo', 'target': 'T1'}]}, CATALOG, 1)
+    mission = MissionExecutor(plan, geometry(), ['robot1'], TravelModel(None), {'retry_wait': 2.}, STARTS)
+    world = World(['robot1'], fail_first=['robot1'])
+    world.apply(1., mission.step(1., world.inputs(1.)))
+    assert not any(e[0] == 'navigate' for e in mission.step(1.1, world.inputs(1.1)))
+    assert mission.tasks['solo'].attempts == 1
+    assert not any(e[0] == 'navigate' for e in mission.step(3., world.inputs(3.)))
+    assert any(e[0] == 'navigate' for e in mission.step(3.2, world.inputs(3.2)))
+
+
+def test_retry_sends_an_idle_teammate_when_the_nearest_robot_cannot_reach_target():
+    class UnreachableFromRobot1(World):
+        def apply(self, now, effects):
+            super().apply(now, effects)
+            if self.motion.get('robot1'):
+                self.status['robot1'], self.motion['robot1'] = 'FAILED', None
+
+    robots = ['robot1', 'robot2']
+    mission, world = run([{'id': 'solo', 'target': 'T1'}], robots, world=UnreachableFromRobot1(robots))
+    task = mission.tasks['solo']
+    assert task.state == TaskState.COMPLETED and task.participants == ['robot2']
+    assert task.failed_legs == {('robot1', 0): 1} and task.attempts == 1

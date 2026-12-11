@@ -1,5 +1,6 @@
 """Asynchronous Nav2 action/lifecycle transport for the mission FSM."""
 
+import json
 from dataclasses import dataclass
 
 from action_msgs.msg import GoalStatus
@@ -8,9 +9,10 @@ from nav2_msgs.action import BackUp, ComputePathToPose, NavigateToPose, Spin
 from nav2_msgs.srv import ClearEntireCostmap, GetCostmap
 import numpy as np
 from rclpy.action import ActionClient
+from std_msgs.msg import String
 
 from .geometry import OccupancyGrid, shift_pose, validate_goals
-from .ros_support import pose_message, steady_timer, yaw
+from .ros_support import LATCHED, pose_message, steady_timer, yaw
 
 
 @dataclass
@@ -24,6 +26,9 @@ class Job:
 class Navigation:
     def __init__(self, node, config, footprint, control_offset):
         self.node, self.config, self.footprint = node, config, footprint
+        self.traffic = {}
+        self.traffic_subscription = node.create_subscription(String, '/rescue/traffic',
+            lambda msg: setattr(self, 'traffic', json.loads(msg.data)), LATCHED)
         self.control_offset = control_offset
         self.clients, self.planners, self.spinners, self.costmaps = {}, {}, {}, {}
         self.backups = {}
@@ -48,6 +53,11 @@ class Navigation:
         self.lifecycle['/map_server/get_state'] = node.create_client(GetState, '/map_server/get_state')
         self.timer = steady_timer(node, .8, self.poll_lifecycle)
         self.selection_timer = steady_timer(node, .1, self.advance_selection)
+
+    def traffic_waits(self, run_id, now):
+        if self.traffic.get('run_id') != run_id or not 0 <= now-self.traffic.get('time', -1e6) < .5:
+            return set()
+        return {r for r, d in self.traffic['robots'].items() if d['state'] in ('blocked', 'yielding', 'clearing')}
 
     def poll_lifecycle(self):
         for service, client in self.lifecycle.items():

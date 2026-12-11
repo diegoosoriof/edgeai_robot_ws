@@ -66,8 +66,8 @@ def test_targets_and_noncolliding_overlays():
         assert targets[name]['radius'] == radius
     start = arena.find("model[@name='start_area']")
     assert start.findall('.//collision') == []
-    np.testing.assert_allclose(list(map(float, start.findtext('pose').split()))[:2], [.7, .5])
-    assert start.findtext('link/visual/geometry/box/size') == '1.4 1.0 0.001'
+    np.testing.assert_allclose(list(map(float, start.findtext('pose').split()))[:2], [1.35, .5])
+    assert start.findtext('link/visual/geometry/box/size') == '2.7 1.0 0.001'
 
 
 def rotation(rpy):
@@ -126,7 +126,7 @@ def test_robot_footprints_and_namespace_isolation():
                     points.append((transform @ np.r_[np.array(half) * signs, 1])[:2])
         lo, hi = np.min(points, axis=0), np.max(points, axis=0)
         # Start region, perimeter walls and an extra 1 cm clearance.
-        assert np.all(lo > [.11, .11]) and np.all(hi < [1.4, 1])
+        assert np.all(lo > [.11, .11]) and np.all(hi < [2.7, 1])
         footprints.append((lo, hi))
     (lo1, hi1), (lo2, hi2) = footprints
     assert np.any((hi1 < lo2) | (hi2 < lo1))

@@ -14,8 +14,8 @@ record, not a certificate that an autonomous simulation run has completed.
   C1 remains north (+Y). The brief describes S1 facing the lower/open arena;
   the east-facing orientation is a deliberate project choice.
 - Robot starts and target IDs/types/centers/radii/hold durations have shared
-  configuration. Robot2 uses the Part 2 start (1.00, 0.65) in both modes;
-  robot1 remains (0.45, 0.45). Part 2 retains its own assignments, goals and
+  configuration. Robot1 and robot2 start at (0.45, 0.50) and (1.10, 0.50)
+  facing north in both modes. Part 2 retains its own assignments, goals and
   navigation tuning.
 - The terminal setup and DDS profile are shared. Part 1/2 have matching entry
   scripts and evidence roots (`runs/part1`, `runs/part2`). Each has a separate
@@ -23,8 +23,8 @@ record, not a certificate that an autonomous simulation run has completed.
 - Part 1's saved-marker registry waits for Start, clears its state at that point,
   and rejects delayed images from before Start. The evidence recorder also
   ignores pre-start observations. Live image previews may run before Start.
-- Target labels are black in both RViz views. The Part 2 package guide no longer
-  refers to an absent full-mission simulation test or to an old branch/commit.
+- Target labels are black in both RViz views. The current Part 2 test and replay
+  commands are in the [multi-agent change notes](../diego.md).
 
 ## Requirement-by-requirement assessment
 
@@ -75,9 +75,9 @@ mount transform. Artifacts from that run are in
 
 The existing `verify_rescue_arena.py` is an isolated sensor/visibility smoke test.
 It teleports its own test robots and is not valid autonomous mission evidence.
-There is no full autonomous Part 2 Gazebo test in this repository. Do not infer
-successful localization/navigation, collision-free trajectories or a compliant
-13-minute demonstration from static tests alone.
+Part 2 now also has opt-in autonomous Gazebo mission tests. These check
+localized footprints, not Gazebo contact events. Static and simulation tests
+are not a record of a compliant 13-minute demonstration.
 
 ## Demonstration procedure still required
 

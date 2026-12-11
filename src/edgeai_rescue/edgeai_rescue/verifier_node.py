@@ -25,6 +25,7 @@ class VerifierNode(Node):
         self.run_id, self.state = '', 'INITIALIZING'
         self.last_sample, self.last_log = None, None
         self.ready_counts = {robot: 0 for robot in self.config['robots']}
+        self.last_draw = None
         self.announced = set()
         self.status_pub = self.create_publisher(String, '/rescue/verification', LATCHED)
         self.marker_pub = self.create_publisher(MarkerArray, '/rescue/markers', LATCHED)
@@ -66,7 +67,10 @@ class VerifierNode(Node):
                                    'yaw_variance': item.yaw_variance}
                            for robot, item in poses.items() if item.pose.finite}
         self.status_pub.publish(String(data=json.dumps(result, allow_nan=False)))
-        self.marker_pub.publish(self.markers(result))
+        if self.marker_pub.get_subscription_count() and (self.last_draw is None or now < self.last_draw
+                                                       or now - self.last_draw >= .25):
+            self.marker_pub.publish(self.markers(result))
+            self.last_draw = now
         if now != self.last_sample and self.run_id:
             self.evidence.write(result)
         for target, check in result['targets'].items():

@@ -1,6 +1,7 @@
 """Build namespaced Nav2 parameters and validate the map-loading interface."""
 
 from copy import deepcopy
+import math
 from pathlib import Path
 
 import yaml
@@ -16,14 +17,52 @@ def replace_robot(value, robot):
     return value.replace('{robot}', robot) if isinstance(value, str) else value
 
 
-def costmap_parameters(robot, footprint, global_map):
+def fleet_rviz(template_path, output_path, robots):
+    """Expand robot displays only for the namespaces in this launch."""
+    config = yaml.safe_load(template_path.read_text())
+    manager = config['Visualization Manager']
+    displays = []
+    colors = ('40; 150; 255', '255; 110; 25', '95; 210; 125', '200; 125; 245')
+    for display in manager['Displays']:
+        if '{robot}' in display['Name']:
+            for robot, color in zip(robots, colors):
+                item = replace_robot(display, robot)
+                if item.get('Color') == '{color}':
+                    item['Color'] = color
+                displays.append(item)
+        else:
+            displays.append(display)
+    manager['Displays'] = displays
+    output_path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+STOP_PADDING = .03
+COSTMAP_RESOLUTION = .025
+LOCAL_FOOTPRINT_PADDING = .04
+GLOBAL_FOOTPRINT_PADDING = .05
+
+
+def footprint_paddings(config):
+    """Total metres added to the URDF footprint on each side in each Nav2 costmap."""
+    settings = config.get('navigation', {})
+    local = float(settings.get('local_footprint_padding', LOCAL_FOOTPRINT_PADDING))
+    global_padding = float(settings.get('global_footprint_padding', GLOBAL_FOOTPRINT_PADDING))
+    if not (math.isfinite(local) and math.isfinite(global_padding) and STOP_PADDING <= local <= global_padding):
+        raise ValueError(f'Footprint padding must be finite and satisfy {STOP_PADDING} <= local <= global')
+    return local, global_padding
+
+
+def costmap_parameters(robot, footprint, global_map, padding=None):
+    if padding is None:
+        padding = GLOBAL_FOOTPRINT_PADDING if global_map else LOCAL_FOOTPRINT_PADDING
     return {
         'use_sim_time': True, 'global_frame': 'map' if global_map else f'{robot}/odom',
         'robot_base_frame': f'{robot}/drive_frame',
-        # Preserve planner access near the S1 stand.
-        **({'robot_radius': .26} if global_map else {'footprint': str(footprint)}),
-        'footprint_padding': .01,
-        'resolution': .025, 'update_frequency': 3. if global_map else 8.,
+        # Keep both planning envelopes outside the independent 3 cm stop
+        # boundary. Costmap cell size is not a physical footprint margin.
+        'footprint': str(footprint),
+        'footprint_padding': padding,
+        'resolution': COSTMAP_RESOLUTION, 'update_frequency': 3. if global_map else 8.,
         'publish_frequency': 2., 'transform_tolerance': .3,
         'rolling_window': not global_map, 'track_unknown_space': global_map,
         **({} if global_map else {'width': 3, 'height': 3}),
@@ -44,20 +83,39 @@ def costmap_parameters(robot, footprint, global_map):
                      'obstacle_max_range': 12., 'raytrace_max_range': 12.},
         },
         'inflation_layer': {'plugin': 'nav2_costmap_2d::InflationLayer',
-                            'cost_scaling_factor': 3., 'inflation_radius': .40},
+                            'cost_scaling_factor': 3., 'inflation_radius': .50},
         'always_send_full_costmap': True,
     }
 
 
-def robot_parameters(template, robot, start, footprint, control_offset):
+def robot_parameters(template, robot, start, footprint, control_offset, config=None):
+    """Apply the mission's per-fleet tuning and resolve one robot namespace."""
+    config = config or {}
     parameters = replace_robot(deepcopy(template), robot)
     amcl = parameters['amcl']['ros__parameters']
     initial = shift_pose([float(start['x']), float(start['y']), float(start['yaw'])], control_offset)
     amcl.update({'initial_pose': {'x': initial[0], 'y': initial[1], 'z': 0., 'yaw': initial[2]}})
-    for name, global_map in (('local_costmap', False), ('global_costmap', True)):
-        control_footprint = [[x-control_offset, y] for x, y in footprint]
-        parameters[name] = {name: {'ros__parameters': costmap_parameters(robot, control_footprint, global_map)}}
-    stop = [[x-control_offset+(.03 if x > 0 else -.03), y+(.03 if y > 0 else -.03)] for x, y in footprint]
+    navigation = config.get('navigation', {})
+    if 'cruise_speed' in navigation:
+        speed = float(navigation['cruise_speed'])
+        if not math.isfinite(speed) or speed <= 0.:
+            raise ValueError('navigation.cruise_speed must be finite and positive')
+        controller = parameters['controller_server']['ros__parameters']
+        controller['FollowPath']['desired_linear_vel'] = speed
+        fallback = controller['ClearanceFollowPath']
+        for limit in ('max_vel_x', 'max_speed_xy'):
+            fallback[limit] = min(fallback[limit], speed)
+    local_padding, global_padding = footprint_paddings(config)
+    control_footprint = [[x-control_offset, y] for x, y in footprint]
+    costmaps = (('local_costmap', False, local_padding), ('global_costmap', True, global_padding))
+    for name, global_map, padding in costmaps:
+        settings = costmap_parameters(robot, control_footprint, global_map, padding)
+        parameters[name] = {name: {'ros__parameters': settings}}
+    stop = [
+        [x - control_offset + (STOP_PADDING if x > 0 else -STOP_PADDING),
+         y + (STOP_PADDING if y > 0 else -STOP_PADDING)]
+        for x, y in footprint
+    ]
     parameters['collision_monitor']['ros__parameters']['StopFootprint']['points'] = str(stop)
     return {robot: parameters}
 

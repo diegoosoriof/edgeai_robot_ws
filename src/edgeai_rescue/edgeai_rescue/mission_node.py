@@ -86,6 +86,7 @@ class MissionNode(Node):
         inputs = Inputs(
             ready=self.map_grid is not None and self.navigation.ready(), localized=localized,
             selection=self.navigation.selection_status(),
+            traffic_waits=self.navigation.traffic_waits(self.run_id, now),
             navigation={robot: job.status for robot, job in self.navigation.jobs.items()},
             verification=verification if fresh and verification.get('run_id') == self.run_id else {},
             recovered=self.navigation.recovered(),

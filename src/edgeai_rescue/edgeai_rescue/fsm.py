@@ -34,6 +34,7 @@ class Inputs:
     navigation: dict = field(default_factory=dict)
     verification: dict = field(default_factory=dict)
     recovered: bool = False
+    traffic_waits: set = field(default_factory=set)
 
 
 class MissionFSM:
@@ -115,6 +116,12 @@ class MissionFSM:
         if self.last_time is not None and now < self.last_time:
             self.s1_completed = self.c1_completed = False
             self.fail(now, 'ROS clock moved backwards; start a new mission')
+        if self.last_time is not None:
+            delta = max(0., now-self.last_time)
+            if self.partner_started_at is not None and self.c1_partner in inputs.traffic_waits:
+                self.partner_started_at += delta
+            if self.state in (State.NAVIGATE_TO_S1, State.NAVIGATE_TO_C1) and self.s1_robot in inputs.traffic_waits:
+                self.state_time += delta
         self.last_time = now
         if self.state in (State.FAILED, State.MISSION_COMPLETED):
             return self.effects
@@ -130,6 +137,15 @@ class MissionFSM:
         elapsed = now-self.state_time
         status = inputs.navigation
         failures = ('FAILED', 'CANCELED', 'REJECTED')
+        # Once the pair is inside C1, hold their actual positions. Chasing the
+        # exact waypoints can provoke a recovery beside the stand or teammate.
+        if (self.state in (State.NAVIGATE_TO_C1, State.WAIT_FOR_C1_PARTNER)
+                and inputs.localized and inputs.verification.get('targets', {}).get('C1', {}).get('eligible')):
+            self.partner_started_at, self.partner_at_c1 = None, True
+            self.active_target = 'C1'
+            self.effects.append(('cancel_all', '', ''))
+            self.transition(State.VERIFY_C1_POSITIONS, now, 'both assigned robots inside C1')
+            return self.effects
         if self.partner_started_at is not None:
             if status.get(self.c1_partner) == 'SUCCEEDED':
                 self.partner_started_at = None

@@ -3,7 +3,7 @@
   <!-- Challenge coordinates in metres: outer bounds [0,5] x [0,5]. -->
   <world name="rescue_arena">
     <physics name="physics" type="ignored">
-      <max_step_size>0.001</max_step_size>
+      <max_step_size>0.004</max_step_size>
       <real_time_factor>1.0</real_time_factor>
     </physics>
     <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics" />
@@ -289,12 +289,12 @@
     <!-- Floor overlays have no collision geometry and are only 1 mm above the floor. -->
     <model name="start_area">
       <static>true</static>
-      <pose>0.7 0.5 0.001 0 0 0</pose>
+      <pose>1.35 0.5 0.001 0 0 0</pose>
       <link name="link">
         <visual name="visual">
           <geometry>
             <box>
-              <size>1.4 1.0 0.001</size>
+              <size>2.7 1.0 0.001</size>
             </box>
           </geometry>
           <cast_shadows>false</cast_shadows>

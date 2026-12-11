@@ -111,6 +111,16 @@ class TravelModel:
             for goal in goals:
                 self._field(goal)
 
+    def reachable(self, start, goal):
+        """Check exact cells on the inflated grid without the travel-time fallback."""
+        for point in (start, goal):
+            row, col = self._cell(point)
+            if not (0 <= row < self.blocked.shape[0] and 0 <= col < self.blocked.shape[1]):
+                return False
+            if self.blocked[row, col]:
+                return False
+        return bool(np.isfinite(self._field(goal)[self._cell(start)]))
+
     def distance(self, start, goal):
         straight = math.hypot(goal[0]-start[0], goal[1]-start[1])
         if self.grid is None or straight < 1e-6:
@@ -139,6 +149,7 @@ class TaskSpec:
     hold: float               # Remaining dwell time.
     depends_on: list = field(default_factory=list)
     priority: int = 0
+    failed_legs: dict = field(default_factory=dict)  # (robot, slot) -> failures for this task
 
     @property
     def robots_needed(self):
@@ -231,7 +242,10 @@ def plan_schedule(tasks, robots, travel, now, done=None, fixed=None, reservation
                 continue
             timing = {robot: arrival(state, robot, task, slot, ready) for robot, slot in option}
             start = max(value[0] for value in timing.values())
-            key = (start+task.hold, sum(value[0] for value in timing.values()), option)
+            # Prefer a fresh robot/slot pairing on a retry. If all options
+            # have failed, the least-tried one is still eligible.
+            failures = sum(task.failed_legs.get(pair, 0) for pair in option)
+            key = (failures, start+task.hold, sum(value[0] for value in timing.values()), option)
             if chosen is None or key < chosen[0]:
                 chosen = (key, option, timing, start)
         if chosen is None:

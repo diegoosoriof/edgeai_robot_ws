@@ -194,3 +194,31 @@ def test_blocked_c1_route_can_wait_for_the_partner_without_canceling():
     assert ('cancel_all', '', '') not in effects
     effects = fsm.step(27, ready(navigation={'robot1': 'SUCCEEDED'}))
     assert ('select', 'C1', '') in effects and fsm.selection_goals == {'robot2': 'C1'}
+
+
+def test_yield_excludes_only_affected_navigation_leg_from_timeout():
+    fsm = MissionFSM(deepcopy(CONFIG))
+    fsm.step(1., ready())
+    fsm.step(2., ready(selection=True))
+    for now in range(3, 202):
+        fsm.step(now, ready(traffic_waits={'robot2'}, navigation={'robot1': 'SUCCEEDED'}))
+    assert fsm.state == State.NAVIGATE_TO_S1
+    assert fsm.start_time == 1.
+    fsm.step(202., ready(navigation={'robot2': 'SUCCEEDED'}))
+    assert fsm.state == State.VERIFY_S1_POSITION
+
+
+def test_verified_pair_holds_without_chasing_blocked_c1_waypoints():
+    fsm = MissionFSM(deepcopy(CONFIG))
+    fsm.s1_completed = fsm.departed_s1 = True
+    fsm.start_time, fsm.state_time, fsm.partner_started_at = 1., 15., 12.
+    fsm.state = State.WAIT_FOR_C1_PARTNER
+    report = {'targets': {'C1': {'eligible': True, 'completed': False}}}
+    effects = fsm.step(20., ready(navigation={'robot1': 'ACTIVE'}, verification=report))
+    assert ('cancel_all', '', '') in effects and not fsm.moving_robots
+    assert fsm.state == State.VERIFY_C1_POSITIONS and fsm.active_target == 'C1'
+    fsm.step(20.1, ready(navigation={'robot1': 'CANCELED'}, verification=report))
+    assert fsm.state == State.HOLD_C1 and not fsm.c1_completed
+    report['targets']['C1']['completed'] = True
+    fsm.step(30.2, ready(verification=report))
+    assert fsm.state == State.C1_COMPLETED

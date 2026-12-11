@@ -80,10 +80,11 @@ class PoseMonitor:
         self.timer = steady_timer(node, .8, self.nomotion_updates)
 
     def nomotion_updates(self):
+        now = self.node.get_clock().now().nanoseconds*1e-9
         for robot, client in self.clients.items():
             seed = self.seed_clients[robot]
             if robot not in self.seed_futures:
-                if not seed.service_is_ready() or self.node.get_clock().now().nanoseconds <= 0:
+                if not seed.service_is_ready() or now <= 0:
                     continue
                 start = self.config['robots'][robot]
                 request = SetInitialPose.Request()
@@ -97,6 +98,11 @@ class PoseMonitor:
                 request.pose.pose.covariance[35] = .01
                 self.seed_futures[robot] = seed.call_async(request)
                 self.node.get_logger().info(f'Initializing {robot} AMCL once with a 5 cm, 0.1 rad prior')
+                continue
+            # AMCL updates moving robots from scans. Refresh stationary poses
+            # when needed for the verifier, even if simulation time runs slowly.
+            pose = self.poses.get(robot)
+            if pose is not None and 0 <= now - seconds(pose.header.stamp) < .75:
                 continue
             future = self.pending.get(robot)
             if client.service_is_ready() and (future is None or future.done()):

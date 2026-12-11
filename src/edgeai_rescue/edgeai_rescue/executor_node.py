@@ -1,10 +1,4 @@
-"""ROS adapter for the multi-robot task executor (Task 2 LLM-guided mission).
-
-Subscribes to structured plans on ``/rescue/mission_plan`` (produced by
-``llm_planner``), allocates robots and drives them through Nav2. Rescue
-completion comes from the independent verifier. Publishes the same state,
-progress and velocity-lock interfaces as the hardcoded mission FSM.
-"""
+"""Run the standard rescue task graph or an operator-provided plan through Nav2."""
 
 import json
 import uuid
@@ -20,6 +14,8 @@ from std_srvs.srv import Trigger
 
 from .executor import DEFAULTS, ExecutorInputs, MissionExecutor, MissionState
 from .geometry import OccupancyGrid, staging_poses, target_slots
+from .launch_support import footprint_paddings
+from .mission_plan import target_catalog, validate_plan
 from .navigation import Navigation
 from .ros_support import JsonEvidence, LATCHED, load_config, pose_message, steady_timer, yaw
 from .scheduler import TravelModel
@@ -33,6 +29,7 @@ class ExecutorNode(Node):
     def __init__(self):
         super().__init__('rescue_task_executor')
         self.config = load_config(self)
+        _, self.global_footprint_padding = footprint_paddings(self.config)
         self.robot_names = list(self.config['robots'])
         self.declare_parameter('evidence_dir', 'rescue_evidence')
         self.declare_parameter('footprint', [-.23, -.17, .20, -.17, .20, .17, -.23, .17])
@@ -57,13 +54,36 @@ class ExecutorNode(Node):
         self.locks = {robot: self.create_publisher(Bool, f'/{robot}/mission_stop', 1) for robot in self.robot_names}
         self.stops = {robot: self.create_publisher(Twist, f'/{robot}/mux_cmd_vel', 1) for robot in self.robot_names}
         self.map_sub = self.create_subscription(MapMessage, '/map', self.on_map, LATCHED)
-        self.plan_sub = self.create_subscription(String, '/rescue/mission_plan', self.on_plan, PLAN_QOS)
+        self.standard_plan = None
+        standard = self.declare_parameter('standard_mission', False).value
+        autostart = self.declare_parameter('autostart_mission', True).value
+        if standard:
+            self.standard_plan = validate_plan([
+                {'id': 'S1', 'target': 'S1'}, {'id': 'C1', 'target': 'C1', 'depends_on': ['S1']}
+            ], target_catalog(self.config), len(self.robot_names))
+            if self.standard_plan['rejected']:
+                raise ValueError(f"Standard rescue tasks unavailable: {self.standard_plan['rejected']}")
+            self.standard_plan['plan_id'] = 'standard_rescue'
+            self.start_service = self.create_service(Trigger, '/rescue/start', self.start)
+        else:
+            self.plan_sub = self.create_subscription(String, '/rescue/mission_plan', self.on_plan, PLAN_QOS)
         self.verification_sub = self.create_subscription(String, '/rescue/verification',
             lambda message: setattr(self, 'verification', json.loads(message.data)), LATCHED)
         self.stop_service = self.create_service(Trigger, '/rescue/stop', self.stop)
         self.timer = steady_timer(self, .1, self.tick)
-        self.get_logger().info(f'Task executor ready with {len(self.robot_names)} robot(s): '
-                               f'{", ".join(self.robot_names)}; waiting for /rescue/mission_plan')
+        if standard and autostart:
+            self.accept_plan(self.standard_plan)
+        else:
+            trigger = '/rescue/start' if standard else '/rescue/mission_plan'
+            self.get_logger().info(f'Task executor ready with {len(self.robot_names)} robot(s), waiting for {trigger}')
+
+    def start(self, request, response):
+        if self.mission and not self.mission.terminal:
+            response.success, response.message = False, 'Mission already running'
+        else:
+            self.accept_plan(self.standard_plan)
+            response.success, response.message = True, 'Rescue mission started'
+        return response
 
     # ----------------------------------------------------------------- inputs
     def on_map(self, message):
@@ -79,7 +99,8 @@ class ExecutorNode(Node):
         geometry = {}
         for name, target in self.config['targets'].items():
             try:
-                staging = staging_poses(target, grid, self.footprint, self.settings['staging_margin'])
+                staging = staging_poses(target, grid, self.footprint, self.settings['staging_margin'],
+                                        padding=self.global_footprint_padding)
             except ValueError as error:
                 self.get_logger().warning(f'{error}; using the unchecked direct staging pose')
                 staging = staging_poses(target, margin=self.settings['staging_margin'])
@@ -97,12 +118,15 @@ class ExecutorNode(Node):
         self.goals_pub.publish(goals)
 
     def on_plan(self, message):
-        now = self.get_clock().now().nanoseconds*1e-9
         try:
             plan = json.loads(message.data)
         except json.JSONDecodeError as error:
             self.get_logger().error(f'Ignoring malformed plan: {error}')
             return
+        self.accept_plan(plan)
+
+    def accept_plan(self, plan):
+        now = self.get_clock().now().nanoseconds*1e-9
         self.evidence.write({'time': now, 'event': 'plan_received', 'plan': plan})
         if not plan.get('valid'):
             self.get_logger().error(f'Plan {plan.get("plan_id")} is not executable: {plan.get("reason")}; '
@@ -184,11 +208,13 @@ class ExecutorNode(Node):
             inputs = ExecutorInputs(
                 ready=self.geometry is not None and self.navigation.ready(),
                 localized=localized, poses=poses,
+                traffic_waits=self.navigation.traffic_waits(self.run_id, now),
                 navigation={robot: job.status for robot, job in self.navigation.jobs.items()},
                 verification=(verification.get('targets', {})
                               if fresh and verification.get('run_id') == self.run_id else {}))
             self.apply(now, executor.step(now, inputs))
-        state = executor.state.name if executor else 'WAITING_FOR_PLAN'
+        idle_state = 'WAITING_FOR_START' if self.standard_plan else 'WAITING_FOR_PLAN'
+        state = executor.state.name if executor else idle_state
         moving = executor.moving_robots if executor else set()
         self.state_pub.publish(String(data=state))
         for robot in self.robot_names:
@@ -199,7 +225,7 @@ class ExecutorNode(Node):
                 self.stops[robot].publish(Twist())
         progress = {'time': now, 'run_id': self.run_id, 'plan_id': (self.plan or {}).get('plan_id'),
                     'state': state, 'localized': localized, 'moving_robots': sorted(moving),
-                    **(executor.summary() if executor else {'reason': 'waiting for /rescue/mission_plan'})}
+                    **(executor.summary() if executor else {'reason': idle_state.lower().replace('_', ' ')})}
         self.progress_pub.publish(String(data=json.dumps(progress)))
         if executor and state != self.last_state and executor.terminal:
             path = self.evidence.path/f'executor_summary_{self.run_id}.json'

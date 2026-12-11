@@ -115,7 +115,8 @@ def describe_robot(xacro_file, name, enable_camera=False):
                     plugin.find(key).text = value
             elif plugin.get('name', '').endswith('JointStatePublisher'):
                 plugin.find('topic').text = f'{prefix}/joint_states'
-    colors = ('0.15 0.55 0.95 1', '1.0 0.45 0.1 1')
+    colors = {'robot1': '0.15 0.55 0.95 1', 'robot2': '1.0 0.45 0.1 1',
+              'robot3': '0.37 0.82 0.49 1', 'robot4': '0.78 0.49 0.96 1'}
     for material in root.findall("link[@name='base_link']/visual/material/color"):
-        material.set('rgba', colors[0 if name == 'robot1' else 1])
+        material.set('rgba', colors.get(name, '1.0 0.45 0.1 1'))
     return ET.tostring(root, encoding='unicode'), footprint

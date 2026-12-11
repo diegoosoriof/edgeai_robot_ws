@@ -1,10 +1,11 @@
+# For a randomized Gazebo world, map, target locations and starts, launch with scenario_seed:=102.
 map_frame: map
 # Robot starts and target IDs/centers/radii/holds come from
 # edgeai_robot_description/config/rescue_{robots,targets}.yaml.
 # Extra start poses, used only when num_robots exceeds the shared arena robots.
 additional_robots:
-  robot3: {x: 0.45, y: 1.15, yaw: 1.570796326795}
-  robot4: {x: 1.00, y: 1.35, yaw: 1.570796326795}
+  robot3: {x: 1.75, y: 0.50, yaw: 1.570796326795}
+  robot4: {x: 2.40, y: 0.50, yaw: 1.570796326795}
 # `robots`/`goals` are the fixed assignments of the hardcoded FSM (mission_mode:=fsm).
 # The task executor (mission_mode:=llm) allocates robots itself and uses robot-independent
 # rescue slots: optional `slots: [[x, y, yaw], ...]` (one per normal target, two per
@@ -43,7 +44,7 @@ localization:
 # Optional collision-checked Nav2 Spin, performed sequentially after initialization.
 initial_scan_angle: 0.0
 s1_departure_distance: 0.4
-# Task executor for the LLM-guided mission (mission_mode:=llm). Simulation seconds.
+# Task executor for the standard fleet and LLM-guided missions. Times are simulation seconds unless noted.
 executor:
   time_budget: 0.0            # Mission time limit; 0 disables it.
   ready_timeout: 90.0         # Navigation/localization readiness before the plan fails.
@@ -53,6 +54,26 @@ executor:
   staging_margin: 0.3         # Wait-pose clearance beyond the rescue radius, metres.
   nominal_speed: 0.25         # Mean speed for travel-time estimates, m/s.
   leg_overhead: 4.0           # Fixed time per navigation leg (turning, acceleration).
+  retry_wait: 2.0             # wait for fresh costmaps before retrying a failed rescue-slot goal
   max_task_attempts: 3        # Navigation failures before a task is declared failed.
   max_robot_failures: 3       # Consecutive failures before a robot is withdrawn.
-  planning_time: 1.0          # Wall-clock budget of the allocation search, seconds.
+  planning_time: 1.0          # wall-clock budget for the allocation search, seconds
+# Forward/reverse planning and tracking are configured in nav2.yaml.
+# Nav2 driving speed and footprint padding (metres per side beyond the body).
+# The separate collision monitor uses 0.03 m. The W1/O2 opening is 0.55 m wide.
+navigation:
+  cruise_speed: 0.45              # path-following cruise speed on clear stretches, m/s
+  local_footprint_padding: 0.03   # 0.34 m body + 2 x 0.03 = 0.40 m wide
+  global_footprint_padding: 0.05  # 0.44 m planned width leaves room to track the path
+traffic:
+  priority_order: [robot1, robot2, robot3, robot4]  # highest right of way first
+  # Reservation rectangles follow the path like a chain. All distances below are metres.
+  lookahead: 0.75               # path length from the axle; every box must be clear
+  spacing: 0.125                # maximum step between boxes; smaller follows curves more closely
+  footprint_margin: 0.05        # extra width on each side of the robot
+  front_margin: 0.02            # extra length at the nose
+  rear_margin: 0.005            # extra length behind the tail
+  replan_patience_seconds: 8.0  # delay before recovery at standstill; active yields keep their routes
+  stall_seconds: 1.0            # minimum standstill for both robots before a normal swap
+  body_swap_seconds: 0.30       # shorter standstill if a reservation reaches the other robot's body
+  swap_lookahead: 0.50          # initial escape checked against the costmap; full lookahead still applies
