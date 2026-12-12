@@ -66,6 +66,42 @@ def robot_parameters(template, robot, start, footprint, control_offset, *, inclu
     return {robot: parameters}
 
 
+def rviz_configuration(template, robots):
+    """Use the saved RViz displays as templates for the active robot namespaces."""
+    config = deepcopy(template)
+    manager = config['Visualization Manager']
+    shared, robot_displays = [], {'robot1': [], 'robot2': []}
+    insertion = None
+    for display in manager['Displays']:
+        name = display['Name'].split(' ', 1)[0]
+        if name in robot_displays:
+            if insertion is None:
+                insertion = len(shared)
+            robot_displays[name].append(display)
+        else:
+            shared.append(display)
+
+    displays = []
+    colors = ('40; 150; 255', '255; 110; 25', '95; 210; 100', '210; 130; 255')
+    for index, robot in enumerate(robots):
+        source = 'robot1' if index % 2 == 0 else 'robot2'
+        for display in robot_displays[source]:
+            display = deepcopy(display)
+            display['Name'] = robot + display['Name'][len(source):]
+            if 'TF Prefix' in display:
+                display['TF Prefix'] = robot
+            for key in ('Topic', 'Description Topic'):
+                if key in display:
+                    display[key]['Value'] = f'/{robot}/' + display[key]['Value'].split('/', 2)[2]
+            if 'Color' in display:
+                display['Color'] = colors[index]
+            displays.append(display)
+    if insertion is not None:
+        shared[insertion:insertion] = displays
+    manager['Displays'] = shared
+    return config
+
+
 def resolve_map(yaml_path, image_override, output):
     yaml_path = Path(yaml_path).expanduser().resolve()
     if not yaml_path.is_file():

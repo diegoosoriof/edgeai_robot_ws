@@ -209,7 +209,7 @@ def _resolve_target(reference, catalog):
     return None
 
 
-def validate_plan(raw, catalog, num_robots):
+def validate_plan(raw, catalog, num_robots, *, defer_fleet_size=False):
     """Turn an LLM reply into an executable plan, recording every rejection.
 
     Invalid items are not silently fixed: unknown targets, impossible
@@ -277,7 +277,7 @@ def validate_plan(raw, catalog, num_robots):
         requested = str(entry['requested_type'] or '').lower()
         if requested and CONFIG_TYPES.get(requested, requested) != kind:
             warnings.append(f'{task_id}: type {requested!r} replaced by the known type {kind!r} of {target}')
-        if kind == 'cooperative' and num_robots < 2:
+        if kind == 'cooperative' and num_robots < 2 and not defer_fleet_size:
             reasons[task_id] = f'cooperative target {target} needs two robots; {num_robots} available'
         tasks[task_id] = {'id': task_id, 'target': target, 'marker_id': catalog[target]['marker_id'],
                           'type': kind, 'depends_on': list(entry['depends_on']),

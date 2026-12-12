@@ -89,8 +89,8 @@ PYTHONPATH=src/edgeai_rescue .pixi/envs/default/bin/python -B -m edgeai_rescue.e
   --instruction 'Rescue S1.' --api-base http://127.0.0.1:8000/v1
 ```
 
-For two bridge endpoints, cooperative rescue still requires the existing measured
-stationarity settings; supply them using `--execution-options`. The LLM request is
+For a fleet profile or multiple bridge endpoints, supply the existing measured
+stationarity settings using `--execution-options`. The LLM request is
 validated before the client opens any robot bridge connection. For a reproducible
 instruction-to-mock-rescue demonstration using a deterministic fake HTTP server and no
 ROS or inference model, run:
@@ -100,6 +100,154 @@ PYTHONPATH=src/edgeai_rescue:src/edgeai_aruco PYTHONDONTWRITEBYTECODE=1 OPENBLAS
   .pixi/envs/default/bin/python -B -m pytest -q -p no:cacheprovider \
   src/edgeai_rescue/test/test_instruction_interpreter.py::test_instruction_executes_normal_then_cooperative_rescue_with_mock_robots
 ```
+
+### Local Edge fleet
+
+The Edge client accepts one to four enabled robots from a version 1
+`simulation_tcp` profile. IDs must match starts in `robots` or `additional_robots`
+in the mission configuration. All profile endpoints are on `127.0.0.1` and use
+distinct unreserved ports. Entries are enabled unless they set `enabled: false`.
+Optional `ros_domain_id` values apply to the entire enabled roster and must be
+distinct. The `fleet_profile` launch argument uses these IDs to place each
+bridge and its robot stack in a separate ROS domain. Profiles without domain
+IDs run in the current shared domain.
+
+Start the existing two-robot Gazebo bridges with their default ports.
+
+```bash
+./start_part2.sh mission_mode:=edge_bridge num_robots:=2 enable_rviz:=false 'gz_args:=-r -s'
+```
+
+In another terminal, run the checked-in profile and structured development plan.
+
+```bash
+PKG=src/edgeai_rescue
+PYTHONPATH="$PKG" .pixi/envs/default/bin/python -B -m edgeai_rescue.edge_client \
+  --map-yaml "$PKG/maps/rescue_reference.yaml" --mission-config "$PKG/config/mission.yaml" \
+  --arena-share src/edgeai_robot_description --footprint-file "$PKG/config/edge_footprint.yaml" \
+  --fleet "$PKG/config/edge_fleet_local.yaml" --plan "$PKG/config/edge_fleet_demo.yaml"
+```
+
+Authorize each simulation bridge using its `/robotN/rescue/start` service.
+Progress begins once all enabled peers are armed with fresh observations.
+The existing `--endpoint` and single-robot options remain available separately.
+Once armed, an Edge run stops if the shared simulation clock stalls for five
+wall-clock seconds. Set `executor.clock_stall_timeout` in the mission
+configuration to change that deadline.
+
+#### Four-robot Gazebo demo
+
+Run the following from the workspace root in three WSL terminals. The four ROS
+bridges listen on `127.0.0.1:18868` through `127.0.0.1:18871` in one shared ROS
+domain. The RViz configuration includes all four robot models and their plans.
+
+1. Start Gazebo and RViz with the optional demo starts.
+
+   ```bash
+   export ROS_DOMAIN_ID=87
+   export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=2
+   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+   ./start_part2.sh mission_mode:=edge_bridge num_robots:=4 enable_rviz:=true \
+     config_file:=src/edgeai_rescue/config/edge_four_demo_mission.yaml 'gz_args:=-r -s'
+   ```
+
+2. Start the coordinator in a separate terminal.
+
+   ```bash
+   PKG=src/edgeai_rescue
+   PYTHONPATH="$PKG" .pixi/envs/default/bin/python -B -m edgeai_rescue.edge_client \
+     --map-yaml "$PKG/maps/rescue_reference.yaml" \
+     --mission-config "$PKG/config/edge_four_demo_mission.yaml" \
+     --arena-share src/edgeai_robot_description --footprint-file "$PKG/config/edge_footprint.yaml" \
+     --fleet "$PKG/config/edge_fleet_four.yaml" --plan "$PKG/config/edge_four_demo_plan.yaml"
+   ```
+
+3. After the coordinator logs all four `connected` events, authorize the four bridges.
+   Retry any service that reports `success=False` once localization is ready.
+
+   ```bash
+   export ROS_DOMAIN_ID=87
+   source ./setup_workspace.bash
+   for robot in robot1 robot2 robot3 robot4; do
+     ros2 service call "/$robot/rescue/start" std_srvs/srv/Trigger '{}'
+   done
+   ```
+
+The coordinator prints a `summary` after the mission. Stop the launch in the
+first terminal with `Ctrl+C` when done. The demo places robots in separate
+parts of the existing arena so S1 and C1 can run concurrently. The scheduler
+chooses the assignments, and each target still requires a 10-second measured
+stationary hold. This plan needs three robots to move and keeps one available.
+The stock `mission.yaml` also starts all four bridges. With its clustered starts
+and the two-robot `edge_fleet_demo.yaml` plan, Nav2 encountered blocked paths and
+the acceptance run was stopped before either rescue completed.
+
+#### Four robots in independent ROS domains
+
+Run the commands from the workspace root. Stop the shared-domain demo first so
+the loopback bridge ports are available. Rebuild once with the existing
+environment to expose the `simulation_monitor` ROS executable.
+
+```bash
+source ./setup_workspace.bash
+colcon build --symlink-install --packages-select edgeai_rescue
+```
+
+1. Start one Gazebo server and four ROS robot stacks with the domain IDs and
+   bridge ports from the fleet profile. The Edge client reads the same robot
+   IDs and TCP endpoints from that profile.
+
+   ```bash
+   export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=2
+   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+   ./start_part2.sh mission_mode:=edge_bridge num_robots:=4 enable_rviz:=false \
+     config_file:=src/edgeai_rescue/config/edge_four_demo_mission.yaml \
+     fleet_profile:=src/edgeai_rescue/config/edge_fleet_isolated.yaml 'gz_args:=-r -s'
+   ```
+
+2. In another terminal, launch the coordinator with the same profile.
+
+   ```bash
+   PKG=src/edgeai_rescue
+   PYTHONPATH="$PKG" .pixi/envs/default/bin/python -B -m edgeai_rescue.edge_client \
+     --map-yaml "$PKG/maps/rescue_reference.yaml" \
+     --mission-config "$PKG/config/edge_four_demo_mission.yaml" \
+     --arena-share src/edgeai_robot_description --footprint-file "$PKG/config/edge_footprint.yaml" \
+     --fleet "$PKG/config/edge_fleet_isolated.yaml" --plan "$PKG/config/edge_four_demo_plan.yaml"
+   ```
+
+3. After the four `connected` events, arm each robot in its assigned domain.
+
+   ```bash
+   source ./setup_workspace.bash
+   for index in 1 2 3 4; do
+     ROS_DOMAIN_ID=$((87 + index)) ros2 service call "/robot$index/rescue/start" std_srvs/srv/Trigger '{}'
+   done
+   ```
+
+   Retry any rejected arm call after localization is ready. Stop the Gazebo
+   launch with `Ctrl+C` after the coordinator prints its summary.
+
+Each robot has a local map server, clock bridge, Nav2, AMCL and peer safety
+publisher. The simulation monitor reads localization in each domain and relays
+the common verification and mission progress snapshots. Navigation actions,
+velocity topics and arming services stay in their respective robot domains.
+If enabled, RViz displays the first robot's domain. For a smaller test fleet,
+disable entries in a copy of the profile, match `num_robots` to the enabled
+count and choose a feasible plan. The one-robot arm service is `/rescue/start`.
+
+### Local organizer-protocol diagnostics
+
+Run `python -m edgeai_rescue.organizer_diagnostics emulate atlas rhea` with
+`PYTHONPATH=src/edgeai_rescue` and the existing Pixi Python. It prints its ephemeral
+loopback command endpoints and a synthetic `/odom` URL. Run
+`python -m edgeai_rescue.organizer_diagnostics ping atlas 127.0.0.1:PORT` against
+the printed endpoint. The explicit `stop` action records a synthetic zero
+Twist in the emulator. The emulator reports receive counts and recorded stops
+when interrupted. Its reply fields and odometry payload are test fixtures.
+These diagnostics refuse organizer ports and have no mission goal interface.
+
+### Structured mission behavior
 
 The plan is a task graph; `depends_on` edges are prerequisites and tasks without an edge may
 run in parallel. `priority` is a soft preference used to break ties:

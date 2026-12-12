@@ -15,12 +15,12 @@ from .verification import RescueVerifier
 
 
 class VerifierNode(Node):
-    def __init__(self):
+    def __init__(self, *, snapshot=None):
         super().__init__('rescue_verifier')
         self.config = load_config(self)
         self.declare_parameter('evidence_dir', 'rescue_evidence')
         self.evidence = JsonEvidence(self.get_parameter('evidence_dir').value, 'verification.jsonl')
-        self.monitor = PoseMonitor(self, self.config)
+        self.snapshot = PoseMonitor(self, self.config).snapshot if snapshot is None else snapshot
         self.verifier = RescueVerifier(self.config)
         self.run_id, self.state = '', 'INITIALIZING'
         self.last_sample, self.last_log = None, None
@@ -51,7 +51,7 @@ class VerifierNode(Node):
         now = self.get_clock().now().nanoseconds*1e-9
         if now <= 0:
             return
-        poses = self.monitor.snapshot()
+        poses = self.snapshot()
         result = self.verifier.sample(now, poses)
         if self.last_sample is not None and now < self.last_sample:
             self.ready_counts = {robot: 0 for robot in self.config['robots']}

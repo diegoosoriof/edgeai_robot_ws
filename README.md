@@ -220,6 +220,10 @@ Mission assignments/goals and tuning:
 [Nav2 configuration](src/edgeai_rescue/config/nav2.yaml),
 [package guide](src/edgeai_rescue/README.md).
 
+The standalone Edge demo can run four Gazebo robots in one shared ROS domain
+or in four independent domains. See the [local launch and arming commands](src/edgeai_rescue/README.md#four-robots-in-independent-ros-domains)
+and the [competition handover](EDGE_COMPETITION_HANDOVER.md) for test results and deployment gaps.
+
 ## Verification and limitations
 
 After building and sourcing `setup_workspace.bash`:

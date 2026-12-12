@@ -111,11 +111,11 @@ class EdgeCoordinator:
         self._goals = {}
         self.goal_ids = count(1)
 
-    def submit_plan(self, raw_plan):
+    def submit_plan(self, raw_plan, *, defer_fleet_size=False):
         """Validate structured tasks using the existing planner's catalog rules."""
         if self.mission is not None or self.stopped:
             raise RuntimeError('The coordinator accepts one mission per instance')
-        plan = validate_plan(raw_plan, self.catalog, len(self.robots))
+        plan = validate_plan(raw_plan, self.catalog, len(self.robots), defer_fleet_size=defer_fleet_size)
         if not plan['valid']:
             raise ValueError(plan['reason'])
         self.mission = MissionExecutor(plan, self.geometry, self.robots, self.travel, self.settings)

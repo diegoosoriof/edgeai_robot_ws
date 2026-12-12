@@ -9,6 +9,9 @@
       <AllowMulticast>false</AllowMulticast>
     </General>
     <Discovery>
+      <!-- Four namespaced Nav2 stacks and the shared nodes exceed the default limit. -->
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>63</MaxAutoParticipantIndex>
       <Peers>
         <Peer Address="127.0.0.1"/>
       </Peers>

@@ -103,6 +103,23 @@ def test_bridge_rejects_unarmed_goals_and_ignores_duplicate_command_ids():
     assert events == ['duplicate_goal_ignored']
 
 
+def test_bridge_reconnect_creates_a_fresh_disarmed_session():
+    left, right = socket.socketpair()
+    with left, right:
+        bridge = SimpleNamespace(
+            link=None, listener=SimpleNamespace(accept=lambda: (left, None)),
+            revision='map-hash', robot='robot2', run_id='previous-session',
+            armed=True, fault='previous fault', last_goal=6, config={'map_frame': 'map'},
+            record=lambda *args, **kwargs: None,
+        )
+        GazeboBridgeNode.accept(bridge, 10.)
+        assert bridge.link.session == bridge.run_id != 'previous-session'
+        assert not bridge.armed and bridge.fault is None and bridge.last_goal == 0
+        goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
+        with pytest.raises(LinkError, match='authorization'):
+            GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.1)
+
+
 def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
     dispatched = []
     lease = CommandLease(10.)

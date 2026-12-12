@@ -1,0 +1,15 @@
+version: 1
+transport: simulation_tcp
+robots:
+  - id: robot1
+    control_endpoint: '127.0.0.1:18868'
+    ros_domain_id: 88
+  - id: robot2
+    control_endpoint: '127.0.0.1:18869'
+    ros_domain_id: 89
+  - id: robot3
+    control_endpoint: '127.0.0.1:18870'
+    ros_domain_id: 90
+  - id: robot4
+    control_endpoint: '127.0.0.1:18871'
+    ros_domain_id: 91

@@ -1,4 +1,4 @@
-"""Run the headless coordinator against one or two local ROS bridges."""
+"""Run the headless coordinator against a configured simulation fleet."""
 
 import argparse
 from contextlib import ExitStack
@@ -15,6 +15,7 @@ import yaml
 from .configuration import load_mission_config
 from .edge_coordinator import BackupGoal, EdgeCoordinator
 from .edge_demo import load_reference_map
+from .edge_fleet import LOOPBACK, load_profile, resolve_fleet
 from .edge_wire import (DEFAULT_PORT, HANDSHAKE_SECONDS, LEASE_SECONDS, Link, LinkError, development_port,
                         fields, identifier, map_revision, real, unpack_observation)
 from .geometry import Pose2D, polygon_at, polygons_overlap, target_slots
@@ -32,6 +33,7 @@ class NetworkRobotAdapter:
         self.action = self.fault = None
         self.armed = self.closed = False
         self.last_state_seq = 0
+        self.observation_stamp = 0.
         self.samples = {}
         self.deadline = time.monotonic() + HANDSHAKE_SECONDS
 
@@ -50,18 +52,26 @@ class NetworkRobotAdapter:
                     or not (data['fault'] is None or identifier(data['fault']))):
                 raise LinkError('Invalid or regressed bridge state')
             observation = unpack_observation(data['observation'], data['action'])
+            if self.armed != data['armed']:
+                self.record('authorization', robot=self.link.robot, time=data['clock'], armed=data['armed'])
             self.clock, self.armed, self.fault = data['clock'], data['armed'], data['fault']
             if data['action'] != self.action and data['action'] is not None:
                 event = ('action_status' if self.action is None or any(
                     self.action[key] != data['action'][key] for key in ('id', 'status', 'uuid')) else 'feedback')
                 self.record(event, robot=self.link.robot, time=self.clock, **data['action'])
             self.action = data['action']
-            if observation is not None:
+            if observation is None:
+                self.samples.clear()
+            else:
+                if not 0. < observation.stamp <= self.clock or observation.stamp < self.observation_stamp:
+                    raise LinkError('Invalid or regressed bridge observation stamp')
+                self.observation_stamp = observation.stamp
                 self.samples[observation.stamp] = observation
                 if len(self.samples) > 16:
                     del self.samples[next(iter(self.samples))]
                 self.record('observation', robot=self.link.robot, time=self.clock, stamp=observation.stamp,
                             estimate=vars(observation.estimate.pose), localized=observation.localized,
+                            available=observation.available,
                             velocity=vars(observation.velocity) if observation.velocity else None)
         if received and received[-1][0] == 'state':
             self.last_state_seq = self.link.received
@@ -109,7 +119,11 @@ class NetworkFleetAdapter:
         return self.snapshot
 
     def dispatch(self, goal):
-        self.peers[goal.robot].dispatch(goal)
+        try:
+            self.peers[goal.robot].dispatch(goal)
+        except (OSError, LinkError) as error:
+            self.disconnect(goal.robot, str(error))
+            raise
 
     def cancel(self, goal):
         try:
@@ -131,16 +145,14 @@ class NetworkFleetAdapter:
             peer.record('link_lost', robot=robot, time=peer.clock, reason=reason)
 
 
-def run_coordinator(config, grid, footprint, sockets, record, plan):
-    revision = map_revision(grid, config['map_frame'])
-    peers = {robot: NetworkRobotAdapter(Link(sock, robot, revision), record) for robot, sock in sockets.items()}
-    fleet = NetworkFleetAdapter(peers)
-    coordinator = EdgeCoordinator(config, grid, footprint, fleet, stationarity=plan.get('stationarity'),
-                                  depart_after_rescue=plan.get('depart_after_rescue', False))
+def run_coordinator(coordinator, fleet, record, clock_timeout):
+    peers = fleet.peers
+    mission = coordinator.mission
     run_id = uuid.uuid4().hex
     last_observation = 0.
+    clock_sample = clock_advanced_at = None
+    started = False
     terminal_at = last_state = None
-    reason = None
     try:
         while True:
             try:
@@ -158,48 +170,53 @@ def run_coordinator(config, grid, footprint, sockets, record, plan):
                             peer.deadline = wall + LEASE_SECONDS
                             updates.append(peer)
                             if peer.fault is not None:
-                                reason = peer.fault
-                                coordinator.stop(reason)
+                                coordinator.stop(peer.fault)
                     except (OSError, LinkError) as error:
-                        reason = f'{robot}: {error}'
                         fleet.disconnect(robot, str(error))
-                        coordinator.stop(reason)
+                        coordinator.stop(f'{robot}: {error}')
                 now = min(peer.clock for peer in peers.values())
-                if coordinator.mission is None and not coordinator.stopped and all(peer.armed for peer in peers.values()):
-                    coordinator.submit_plan(plan)
-                mission = coordinator.mission
-                if mission and not mission.terminal and now > (coordinator.last_tick or 0.):
+                if not mission.terminal:
+                    if all(peer.armed for peer in peers.values()):
+                        started = True
+                    elif started:
+                        coordinator.stop('Fleet motion authorization was withdrawn')
+                if started and not mission.terminal:
+                    if clock_sample is None or now > clock_sample:
+                        clock_sample, clock_advanced_at = now, wall
+                    elif wall - clock_advanced_at >= clock_timeout:
+                        coordinator.stop('Bridge simulation clock stopped advancing')
+                if started and not mission.terminal and now > (coordinator.last_tick or 0.):
                     stamp = fleet.select(last_observation, now)
                     if stamp or now - last_observation > coordinator.localization['max_observation_gap']:
-                        coordinator.tick(now)
+                        try:
+                            coordinator.tick(now)
+                        except (OSError, LinkError) as error:
+                            coordinator.stop(f'Goal dispatch failed: {error}')
                         last_observation = stamp or last_observation
-                        if plan.get('stationarity') and coordinator.verification is not None:
+                        if coordinator.verifier.stationarity is not None and coordinator.verification is not None:
                             record('verification', **coordinator.verification)
                 for peer in updates:
                     if not peer.closed:
-                        peer.progress(mission, run_id)
+                        try:
+                            peer.progress(mission if started or mission.terminal else None, run_id)
+                        except (OSError, LinkError) as error:
+                            fleet.disconnect(peer.link.robot, str(error))
+                            coordinator.stop(f'{peer.link.robot}: {error}')
                 time.sleep(.02)
             except KeyboardInterrupt:
-                reason = 'Stopped by operator on Edge'
-                coordinator.stop(reason)
+                coordinator.stop('Stopped by operator on Edge')
 
-            mission = coordinator.mission
-            state = mission.state.name if mission else 'WAITING_FOR_PLAN'
+            state = mission.state.name if started or mission.terminal else 'WAITING_FOR_PLAN'
             if state != last_state:
                 record('mission_state', time=min(peer.clock for peer in peers.values()),
-                       state=state, reason=mission.reason if mission else None)
+                       state=state, reason=mission.reason if state != 'WAITING_FOR_PLAN' else None)
                 last_state = state
-            if terminal_at is None and (coordinator.stopped or (mission and mission.terminal)):
+            if terminal_at is None and mission.terminal:
                 terminal_at = time.monotonic()
-    except (OSError, LinkError) as error:
-        reason = str(error)
-        coordinator.stop(reason)
     finally:
         for peer in peers.values():
             peer.link.close()
-    if coordinator.mission is not None:
-        return coordinator.mission.summary()
-    return {'state': 'STOPPED', 'reason': reason, 'tasks': {}}
+    return mission.summary()
 
 
 def endpoint(value):
@@ -233,15 +250,33 @@ def configure_staging(config, overrides, grid, footprint):
         target['staging'] = poses
 
 
+def load_footprint(path):
+    points = yaml.safe_load(path.read_text())
+    if (not isinstance(points, list) or len(points) < 3 or any(
+            not isinstance(point, list) or len(point) != 2 or not all(map(real, point)) for point in points)):
+        raise ValueError('Footprint must contain at least three finite x/y pairs')
+    orientation = None
+    for index, (x, y) in enumerate(points):
+        ax, ay = points[(index + 1) % len(points)]
+        for offset in range(2, len(points)):
+            px, py = points[(index + offset) % len(points)]
+            side = (ax - x)*(py - y) - (ay - y)*(px - x)
+            if side == 0. or (orientation is not None and (side > 0.) != orientation):
+                raise ValueError('Footprint must be a nondegenerate convex polygon in vertex order')
+            orientation = side > 0.
+    return points
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--map-yaml', type=Path, required=True)
     parser.add_argument('--mission-config', type=Path, required=True)
     parser.add_argument('--arena-share', type=Path, required=True)
     parser.add_argument('--footprint-file', type=Path, required=True)
-    parser.add_argument('--robot', default='robot2')
-    parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=development_port, default=DEFAULT_PORT)
+    parser.add_argument('--fleet', type=Path, help='versioned simulation fleet profile')
+    parser.add_argument('--robot')
+    parser.add_argument('--host')
+    parser.add_argument('--port', type=development_port)
     parser.add_argument('--endpoint', type=endpoint, action='append', metavar='ROBOT=IPv4:PORT')
     parser.add_argument('--plan', type=Path, help='structured mission YAML and optional execution settings')
     parser.add_argument('--instruction', help='one initial English rescue instruction; mutually exclusive with --plan')
@@ -263,12 +298,22 @@ def main(argv=None):
         parser.error('Use either --instruction or --plan, not both')
     if args.execution_options and not args.instruction:
         parser.error('--execution-options is only used with --instruction')
-    config = load_mission_config(args.mission_config, args.arena_share)
-    endpoints = dict(args.endpoint or [(args.robot, (args.host, args.port))])
-    if (args.endpoint and len(args.endpoint) != len(endpoints) or not 1 <= len(endpoints) <= 2
-            or len(set(endpoints.values())) != len(endpoints) or not endpoints.keys() <= config['robots'].keys()):
-        parser.error('Choose one or two configured robots with unique identities and endpoints')
-    config['robots'] = {robot: config['robots'][robot] for robot in endpoints}
+    if sum((bool(args.fleet), bool(args.endpoint), any(v is not None for v in (args.robot, args.host, args.port)))) > 1:
+        parser.error('Choose --fleet, --endpoint, or the single-robot options')
+    if args.fleet and not (args.plan or args.instruction):
+        parser.error('--fleet requires an explicit --plan or --instruction')
+    try:
+        config = load_mission_config(args.mission_config, args.arena_share)
+        if args.fleet:
+            config['robots'], endpoints = load_profile(args.fleet, config)
+        else:
+            selected = args.endpoint or [(args.robot or 'robot2', (args.host or LOOPBACK, args.port or DEFAULT_PORT))]
+            for _, (host, _) in selected:
+                socket.inet_pton(socket.AF_INET, host)
+            config['robots'], endpoints = resolve_fleet(
+                config, [(robot, address, True, None) for robot, address in selected])
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(str(error))
     execution_options = {}
     if args.instruction:
         if args.execution_options:
@@ -303,13 +348,21 @@ def main(argv=None):
     if (not isinstance(plan, dict) or not isinstance(plan.get('staging', {}), dict)
             or type(plan.get('depart_after_rescue', False)) is not bool):
         parser.error('Plan must be a mapping with optional staging and Boolean depart_after_rescue')
-    if len(endpoints) > 1 and not plan.get('stationarity'):
-        parser.error('A two-robot plan must include measured stationarity limits')
-    grid = load_reference_map(args.map_yaml)
-    footprint = yaml.safe_load(args.footprint_file.read_text())
+    if (args.fleet or len(endpoints) > 1) and not plan.get('stationarity'):
+        parser.error('Fleet profiles and multi-robot runs require measured stationarity limits')
     try:
+        grid = load_reference_map(args.map_yaml)
+        footprint = load_footprint(args.footprint_file)
         configure_staging(config, plan.get('staging', {}), grid, footprint)
-    except ValueError as error:
+        fleet = NetworkFleetAdapter({})
+        coordinator = EdgeCoordinator(config, grid, footprint, fleet, stationarity=plan.get('stationarity'),
+                                      depart_after_rescue=plan.get('depart_after_rescue', False))
+        coordinator.submit_plan(plan, defer_fleet_size=not args.instruction)
+        revision = map_revision(grid, config['map_frame'])
+        clock_timeout = (config.get('executor') or {}).get('clock_stall_timeout', 5.)
+        if not real(clock_timeout) or clock_timeout <= 0.:
+            raise ValueError('clock_stall_timeout must be finite and positive')
+    except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     evidence = args.evidence_dir / f'edge_{uuid.uuid4().hex}.jsonl'
@@ -321,13 +374,16 @@ def main(argv=None):
                 print(entry, flush=True)
 
         try:
-            sockets = {}
+            deadline = time.monotonic() + HANDSHAKE_SECONDS
             for robot, address in endpoints.items():
-                socket.inet_pton(socket.AF_INET, address[0])
-                sockets[robot] = stack.enter_context(socket.create_connection(address, timeout=HANDSHAKE_SECONDS))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.:
+                    raise TimeoutError('Fleet connection deadline expired')
+                sock = stack.enter_context(socket.create_connection(address, timeout=remaining))
+                fleet.peers[robot] = NetworkRobotAdapter(Link(sock, robot, revision), record)
         except OSError as error:
             parser.exit(1, f'Cannot connect to the bridge: {error}\n')
-        summary = run_coordinator(config, grid, footprint, sockets, record, plan)
+        summary = run_coordinator(coordinator, fleet, record, clock_timeout)
         record('summary', **summary)
     return 0 if summary['state'] == 'COMPLETED' and all(
         task['state'] == 'COMPLETED' for task in summary['tasks'].values()) else 1

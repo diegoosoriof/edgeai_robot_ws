@@ -1,12 +1,16 @@
 """Exercise the Gazebo adapter's observation and goal contract without a ROS graph."""
 
+import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from launch import LaunchContext
+import pytest
 import yaml
 
 from edgeai_rescue.edge_coordinator import BackupGoal, NavigationGoal, NavigationStatus
+from edgeai_rescue.edge_fleet import load_profile
 from edgeai_rescue.gazebo_edge import GazeboEdgeNode, GazeboRobotAdapter
 from edgeai_rescue.geometry import Pose2D
 from edgeai_rescue.launch_support import robot_parameters
@@ -118,6 +122,65 @@ def test_single_robot_keeps_lidar_collision_monitor_and_both_locks():
     assert set(single['twist_mux']['ros__parameters']['locks']) == {'mission', 'localization'}
     for area in ('local_costmap', 'global_costmap'):
         assert single[area][area]['ros__parameters']['obstacle_layer']['observation_sources'] == 'scan'
+
+
+@pytest.mark.parametrize('count,profile,isolated', [
+    (2, 'edge_fleet_local.yaml', False), (4, 'edge_fleet_four.yaml', False),
+    (4, 'edge_fleet_isolated.yaml', True),
+])
+def test_bridge_launch_matches_local_fleet_profile(tmp_path, monkeypatch, count, profile, isolated):
+    pkg = Path(__file__).resolve().parents[1]
+    arena = pkg.parent / 'edgeai_robot_description'
+    spec = importlib.util.spec_from_file_location('rescue_part2', pkg/'launch/rescue_part2.launch.py')
+    launch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launch)
+    monkeypatch.setattr(launch, 'Node', lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(launch, 'get_package_share_directory', lambda _package: str(tmp_path))
+    monkeypatch.setenv('ROS_LOG_DIR', str(tmp_path/'ros'))
+    context = LaunchContext()
+    context.launch_configurations.update({
+        'config_file': str(pkg/'config/mission.yaml'), 'mission_mode': 'edge_bridge', 'num_robots': str(count),
+        'map_yaml': str(pkg/'maps/rescue_reference.yaml'), 'map_image': '', 'evidence_dir': str(tmp_path),
+        'gz_args': '-r -s', 'bridge_host': '127.0.0.1', 'bridge_port': str(launch.DEFAULT_PORT),
+        'enable_rviz': 'true', 'fleet_profile': str(pkg/'config'/profile) if isolated else '',
+    })
+
+    actions = launch.launch_part2(context, pkg, arena)
+    nodes = [action for action in actions if isinstance(action, SimpleNamespace)]
+    bridges = [action.parameters[-1] for action in nodes if action.executable == 'gazebo_bridge']
+    resolved_config, = tmp_path.glob('*/mission_config.yaml')
+    config = yaml.safe_load(resolved_config.read_text())
+    starts, fleet = load_profile(pkg/'config'/profile, config)
+    assert starts == config['robots']
+    assert {bridge['robot_name']: (bridge['bridge_host'], bridge['bridge_port']) for bridge in bridges} == fleet
+    assert sum(bridge['publish_fleet_progress'] for bridge in bridges) == 1
+    assert {node.namespace for node in nodes if node.executable == 'collision_monitor'} == set(fleet)
+    peer_nodes = [node for node in nodes if node.executable == 'peer_obstacles']
+    if isolated:
+        domain_ids = dict(zip(fleet, map(str, range(88, 92))))
+        for node in nodes:
+            if hasattr(node, 'namespace'):
+                assert node.additional_env == {'ROS_DOMAIN_ID': domain_ids[node.namespace]}
+        assert {node.parameters[-1]['robot_name']: node.additional_env['ROS_DOMAIN_ID']
+                for node in peer_nodes} == domain_ids
+        for name in ('map_server', 'clock_bridge'):
+            assert {node.additional_env['ROS_DOMAIN_ID'] for node in nodes
+                    if getattr(node, 'name', None) == name} == set(domain_ids.values())
+        monitor, = [node for node in nodes if node.executable == 'simulation_monitor']
+        assert monitor.parameters[-1]['robot_domains'] == [88, 89, 90, 91]
+        assert monitor.additional_env == {'ROS_DOMAIN_ID': '88'}
+    else:
+        assert len(peer_nodes) == 1
+
+    rviz, = [node for node in nodes if node.executable == 'rviz2']
+    displays = yaml.safe_load(Path(rviz.arguments[1]).read_text())['Visualization Manager']['Displays']
+    visible = ['robot1'] if isolated else list(fleet)
+    assert {display['TF Prefix']: display['Description Topic']['Value']
+            for display in displays if display['Class'] == 'rviz_default_plugins/RobotModel'} == {
+                robot: f'/{robot}/robot_description' for robot in visible}
+    topics = {display['Topic']['Value'] for display in displays if 'Topic' in display}
+    assert {'/map', '/rescue/markers', '/rescue/goals'} <= topics
+    assert {f'/{robot}/plan' for robot in visible} <= topics
 
 
 def test_operator_stop_before_map_prevents_autostart(monkeypatch):

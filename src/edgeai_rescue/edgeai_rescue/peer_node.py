@@ -21,7 +21,10 @@ class PeerNode(Node):
         self.footprint = np.asarray(self.get_parameter('footprint').value).reshape(-1, 2)
         self.status, self.progress = {}, {}
         self.clouds, self.locks, self.stops = {}, {}, {}
-        for robot in self.config['robots']:
+        robot_name = self.declare_parameter('robot_name', '').value
+        if robot_name and robot_name not in self.config['robots']:
+            raise ValueError(f'No configured robot named {robot_name}')
+        for robot in ((robot_name,) if robot_name else self.config['robots']):
             self.clouds[robot] = self.create_publisher(PointCloud2, f'/{robot}/peer_obstacles', 1)
             self.locks[robot] = self.create_publisher(Bool, f'/{robot}/localization_stop', 1)
             self.stops[robot] = self.create_publisher(Twist, f'/{robot}/mux_cmd_vel', 1)
@@ -38,7 +41,7 @@ class PeerNode(Node):
                    and all(localized.get(robot, False) for robot in self.config['robots'])
                    and 0 <= now-self.progress.get('time', -1e6) < .5)
         poses = self.status.get('poses', {})
-        for robot in self.config['robots']:
+        for robot in self.clouds:
             self.locks[robot].publish(Bool(data=not healthy))
             if not healthy:
                 self.stops[robot].publish(Twist())

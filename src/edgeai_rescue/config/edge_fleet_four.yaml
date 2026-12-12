@@ -1,0 +1,11 @@
+version: 1
+transport: simulation_tcp
+robots:
+  - id: robot1
+    control_endpoint: '127.0.0.1:18868'
+  - id: robot2
+    control_endpoint: '127.0.0.1:18869'
+  - id: robot3
+    control_endpoint: '127.0.0.1:18870'
+  - id: robot4
+    control_endpoint: '127.0.0.1:18871'

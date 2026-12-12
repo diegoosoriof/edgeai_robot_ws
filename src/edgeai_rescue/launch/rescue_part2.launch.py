@@ -16,8 +16,9 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import yaml
 
-from edgeai_rescue.launch_support import resolve_map, robot_parameters
+from edgeai_rescue.launch_support import resolve_map, robot_parameters, rviz_configuration
 from edgeai_rescue.configuration import load_mission_config
+from edgeai_rescue.edge_fleet import read_profile, resolve_fleet
 from edgeai_rescue.edge_wire import DEFAULT_PORT, development_port
 from edgeai_rescue.geometry import shift_pose
 from edgeai_rescue.robot_model import describe_robot, drive_center_x
@@ -29,18 +30,34 @@ def launch_part2(context, share, description_share):
 
     config_path = Path(value('config_file')).expanduser().resolve()
     mode, num_robots = value('mission_mode'), int(value('num_robots'))
+    profile_path = value('fleet_profile')
     edge_mode = mode in ('edge', 'edge_bridge')
-    if (mode == 'edge' and num_robots != 1) or (mode == 'edge_bridge' and num_robots > 2):
-        raise ValueError('Use one robot for same-process Edge or one or two for separate-process Edge')
+    if mode == 'edge' and num_robots != 1:
+        raise ValueError('Use one robot for same-process Edge, or use mission_mode:=edge_bridge')
+    if profile_path and mode != 'edge_bridge':
+        raise ValueError('fleet_profile requires mission_mode:=edge_bridge')
     single_edge = edge_mode and num_robots == 1
-    config = load_mission_config(config_path, description_share, None if single_edge else num_robots)
+    config = load_mission_config(config_path, description_share, None if single_edge or profile_path else num_robots)
+    domains = {}
+    if profile_path:
+        entries = read_profile(Path(profile_path).expanduser())
+        config['robots'], endpoints = resolve_fleet(config, entries)
+        if len(endpoints) != num_robots:
+            raise ValueError('num_robots must match the enabled fleet profile count')
+        domains = {robot: domain for robot, _, enabled, domain in entries if enabled and domain is not None}
     if mode == 'fsm' and set(config['robots']) != {'robot1', 'robot2'}:
         raise ValueError('The hardcoded FSM requires exactly robot1 and robot2; use mission_mode:=llm')
-    if single_edge:
+    if single_edge and not profile_path:
         robot = value('edge_robot')
         if robot not in config['robots']:
             raise ValueError(f'Edge demo robot {robot!r} has no configured arena start pose')
         config['robots'] = {robot: config['robots'][robot]}
+    if mode == 'edge_bridge' and not profile_path:
+        base_port = development_port(value('bridge_port'))
+        endpoints = {robot: (value('bridge_host'), development_port(base_port + index))
+                     for index, robot in enumerate(config['robots'])}
+    leader = next(iter(config['robots']))
+    environments = {robot: {'ROS_DOMAIN_ID': str(domains[robot])} if domains else {} for robot in config['robots']}
     temporary = tempfile.TemporaryDirectory(prefix='edgeai_part2_')
     temporary_path = Path(temporary.name)
     map_yaml = resolve_map(value('map_yaml'), value('map_image'), temporary_path/'map.yaml')
@@ -67,14 +84,18 @@ def launch_part2(context, share, description_share):
             PythonLaunchDescriptionSource(str(Path(get_package_share_directory('ros_gz_sim'))/'launch/gz_sim.launch.py')),
             launch_arguments={'gz_args': value('gz_args')+' '+str(description_share/'worlds/rescue_arena.sdf'),
                               'on_exit_shutdown': 'true'}.items()),
-        Node(package='ros_gz_bridge', executable='parameter_bridge', name='clock_bridge', output='screen',
-             arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock']),
-        Node(package='nav2_map_server', executable='map_server', name='map_server', output='screen',
-             parameters=[common, {'yaml_filename': map_yaml, 'topic_name': 'map', 'frame_id': 'map'}]),
-        Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='map_lifecycle_manager',
-             output='screen', parameters=[common, {'autostart': True, 'node_names': ['map_server']}]),
     ]
+    for env in (environments.values() if domains else [{}]):
+        actions.extend([
+            Node(package='ros_gz_bridge', executable='parameter_bridge', name='clock_bridge', output='screen',
+                 additional_env=env, arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock']),
+            Node(package='nav2_map_server', executable='map_server', name='map_server', output='screen',
+                 additional_env=env, parameters=[common, {'yaml_filename': map_yaml, 'topic_name': 'map', 'frame_id': 'map'}]),
+            Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='map_lifecycle_manager',
+                 output='screen', additional_env=env, parameters=[common, {'autostart': True, 'node_names': ['map_server']}]),
+        ])
     for robot, start in config['robots'].items():
+        env = environments[robot]
         description, _ = descriptions[robot]
         params_path = temporary_path/f'{robot}_nav2.yaml'
         params = robot_parameters(template, robot, start, footprint, control_offset, include_peers=not single_edge)
@@ -86,13 +107,14 @@ def launch_part2(context, share, description_share):
                       f'qos_overrides.{prefix}/joint_states.publisher.reliability': 'best_effort'}
         actions.extend([
             Node(package='robot_state_publisher', executable='robot_state_publisher', name='robot_state_publisher',
-                 namespace=robot, output='screen', parameters=[common, {'robot_description': description,
+                 namespace=robot, output='screen', additional_env=env, parameters=[common, {'robot_description': description,
                                                                      'frame_prefix': f'{robot}/'}]),
             Node(package='ros_gz_sim', executable='create', namespace=robot, output='screen',
+                 additional_env=env,
                  arguments=['-name', robot, '-topic', f'{prefix}/robot_description', '-x', str(spawn[0]),
                             '-y', str(spawn[1]), '-z', '.01', '-Y', str(spawn[2])]),
             Node(package='ros_gz_bridge', executable='parameter_bridge', namespace=robot, name='ros_gz_bridge',
-                 output='screen', parameters=[sensor_qos], remappings=[(f'{prefix}/tf', '/tf')], arguments=[
+                 output='screen', additional_env=env, parameters=[sensor_qos], remappings=[(f'{prefix}/tf', '/tf')], arguments=[
                      f'{prefix}/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist',
                      f'{prefix}/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
                      f'{prefix}/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V',
@@ -100,7 +122,7 @@ def launch_part2(context, share, description_share):
                      f'{prefix}/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model',
                  ]),
             Node(package='twist_mux', executable='twist_mux', namespace=robot, name='twist_mux', output='screen',
-                 parameters=[str(params_path)], remappings=[('cmd_vel_out', 'mux_cmd_vel')]),
+                 additional_env=env, parameters=[str(params_path)], remappings=[('cmd_vel_out', 'mux_cmd_vel')]),
         ])
         for package, executable, name in (
             ('nav2_amcl', 'amcl', 'amcl'),
@@ -111,11 +133,11 @@ def launch_part2(context, share, description_share):
             ('nav2_collision_monitor', 'collision_monitor', 'collision_monitor'),
         ):
             actions.append(Node(package=package, executable=executable, namespace=robot, name=name,
-                                output='screen', parameters=[str(params_path)],
+                                output='screen', additional_env=env, parameters=[str(params_path)],
                                 remappings=[('cmd_vel', 'nav_cmd_vel')] if name in ('controller_server', 'behavior_server') else []))
         actions.append(Node(
             package='nav2_lifecycle_manager', executable='lifecycle_manager', namespace=robot,
-            name='navigation_lifecycle_manager', output='screen', parameters=[common, {
+            name='navigation_lifecycle_manager', output='screen', additional_env=env, parameters=[common, {
                 'autostart': True, 'bond_timeout': 5.,
                 'node_names': ['amcl', 'controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'collision_monitor'],
             }]))
@@ -132,16 +154,14 @@ def launch_part2(context, share, description_share):
                         parameters=settings+[
                             {'autostart_mission': value('autostart_mission').lower() == 'true'}])]
     elif mode == 'edge_bridge':
-        base_port = development_port(value('bridge_port'))
         mission = [
             Node(package='edgeai_rescue', executable='gazebo_bridge',
                  name='rescue_gazebo_bridge' if single_edge else f'rescue_gazebo_bridge_{robot}',
-                 output='screen', parameters=settings+[{
-                     'robot_name': robot, 'bridge_host': value('bridge_host'),
-                     'bridge_port': development_port(base_port + index),
-                     'publish_fleet_progress': index == 0,
+                 output='screen', additional_env=environments[robot], parameters=settings+[{
+                     'robot_name': robot, 'bridge_host': endpoints[robot][0], 'bridge_port': endpoints[robot][1],
+                     'publish_fleet_progress': robot == leader,
                  }])
-            for index, robot in enumerate(config['robots'])
+            for robot in config['robots']
         ]
     else:
         executor = {'time_budget': float(value('time_budget'))} if value('time_budget') else {}
@@ -161,13 +181,32 @@ def launch_part2(context, share, description_share):
                      'json_mode': value('llm_json_mode').lower() == 'true',
                  }]),
         ]
+    rviz_path = share/'rviz/rescue_part2.rviz'
+    if value('enable_rviz').lower() == 'true':
+        rviz = rviz_configuration(yaml.safe_load(rviz_path.read_text()), [leader] if domains else config['robots'])
+        rviz_path = temporary_path/'rescue_part2.rviz'
+        rviz_path.write_text(yaml.safe_dump(rviz, sort_keys=False))
+    if domains:
+        monitoring = [Node(package='edgeai_rescue', executable='simulation_monitor', name='rescue_verifier',
+                           output='screen', additional_env=environments[leader],
+                           parameters=settings+[{'robot_domains': list(domains.values())}])]
+        monitoring += [
+            Node(package='edgeai_rescue', executable='peer_obstacles', name=f'rescue_peer_obstacles_{robot}',
+                 output='screen', additional_env=environments[robot], parameters=settings+[{'robot_name': robot}])
+            for robot in config['robots']
+        ]
+    else:
+        monitoring = [
+            Node(package='edgeai_rescue', executable='verifier', name='rescue_verifier', output='screen', parameters=settings),
+            Node(package='edgeai_rescue', executable='peer_obstacles', name='rescue_peer_obstacles', output='screen', parameters=settings),
+        ]
     actions.extend([
-        Node(package='edgeai_rescue', executable='verifier', name='rescue_verifier', output='screen', parameters=settings),
-        Node(package='edgeai_rescue', executable='peer_obstacles', name='rescue_peer_obstacles', output='screen', parameters=settings),
+        *monitoring,
         *mission,
         Node(package='rviz2', executable='rviz2', name='rescue_part2_rviz', output='screen', parameters=[common],
+             additional_env=environments[leader],
              condition=IfCondition(LaunchConfiguration('enable_rviz')),
-             arguments=['-d', str(share/'rviz/rescue_part2.rviz')]),
+             arguments=['-d', str(rviz_path)]),
     ])
     return actions
 
@@ -184,11 +223,13 @@ def generate_launch_description():
         DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'llm', 'edge', 'edge_bridge'],
                               description='fsm, llm, same-process edge, or separate-process edge_bridge'),
         DeclareLaunchArgument('num_robots', default_value='2', choices=['1', '2', '3', '4'],
-                              description='Robots to spawn. fsm needs 2, edge needs 1, edge_bridge supports up to 2'),
+                              description='Robots to spawn. fsm needs 2, edge needs 1, edge_bridge supports 1–4'),
         DeclareLaunchArgument('edge_robot', default_value='robot2',
                               description='One configured arena robot for the standalone S1 demonstration'),
         DeclareLaunchArgument('bridge_host', default_value='127.0.0.1'),
         DeclareLaunchArgument('bridge_port', default_value=str(DEFAULT_PORT)),
+        DeclareLaunchArgument('fleet_profile', default_value='',
+                              description='Optional edge_bridge fleet profile for endpoints and independent ROS domains'),
         DeclareLaunchArgument('llm_api_base', default_value='http://127.0.0.1:8000/v1',
                               description='OpenAI-compatible endpoint of the LLM on the GPU edge node'),
         DeclareLaunchArgument('llm_model', default_value='', description='Model name; empty selects the first served model'),
