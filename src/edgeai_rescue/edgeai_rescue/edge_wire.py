@@ -4,7 +4,9 @@ from collections import deque
 from hashlib import sha256
 import json
 import math
+from queue import Empty, Queue
 import struct
+from threading import Event, Lock, Thread
 
 from .edge_coordinator import BackupGoal, NavigationGoal, NavigationReport, NavigationStatus, RobotObservation
 from .geometry import Pose2D
@@ -140,6 +142,13 @@ def _unique_pairs(pairs):
     return value
 
 
+def decode_json(payload):
+    try:
+        return json.loads(payload, object_pairs_hook=_unique_pairs)
+    except (ValueError, RecursionError) as error:
+        raise LinkError('Malformed JSON') from error
+
+
 class Link:
     """One socket and one session. Each poll performs bounded, nonblocking I/O."""
 
@@ -170,10 +179,7 @@ class Link:
         return seq
 
     def _decode(self, payload):
-        try:
-            frame = json.loads(payload, object_pairs_hook=_unique_pairs)
-        except (ValueError, RecursionError) as error:
-            raise LinkError('Malformed JSON') from error
+        frame = decode_json(payload)
         fields(frame, 'version robot map session seq kind data')
         if (type(frame['version']) is not int or frame['version'] != WIRE_VERSION or frame['robot'] != self.robot
                 or frame['map'] != self.revision or not identifier(frame['session'])
@@ -187,7 +193,7 @@ class Link:
         self.received = frame['seq']
         return frame['kind'], frame['data']
 
-    def poll(self):
+    def poll(self, receive_limit=MAX_RECEIVE_FRAMES):
         for _ in range(MAX_QUEUE):
             if not self.outgoing:
                 break
@@ -201,16 +207,132 @@ class Link:
                 self.outgoing[0] = self.outgoing[0][sent:]
                 break
             self.outgoing.popleft()
-        try:
-            chunk = self.socket.recv(MAX_FRAME * 2)
-        except BlockingIOError:
+        if not receive_limit:
             return []
-        if not chunk:
-            raise LinkError('Peer disconnected')
-        self.incoming.extend(chunk)
-        lines = self.incoming.split(b'\n')
+        # Drain complete buffered frames before reading another bounded chunk.
+        if b'\n' not in self.incoming:
+            try:
+                chunk = self.socket.recv(MAX_FRAME * 2)
+            except BlockingIOError:
+                return []
+            if not chunk:
+                raise LinkError('Peer disconnected')
+            self.incoming.extend(chunk)
+        lines = self.incoming.split(b'\n', receive_limit)
         self.incoming = lines.pop()
-        if (len(lines) > MAX_RECEIVE_FRAMES or len(self.incoming) >= MAX_FRAME
+        if ((len(self.incoming) >= MAX_FRAME and b'\n' not in self.incoming)
                 or any(len(line) >= MAX_FRAME for line in lines)):
-            raise LinkError('Receive queue or frame too large')
+            raise LinkError('Receive frame too large')
         return [self._decode(line) for line in lines]
+
+
+class CommandConnection:
+    """Run the existing wire protocol on a worker with bounded mailboxes."""
+
+    def __init__(self, sock, robot, revision, session=None):
+        self.robot, self.revision, self.session = robot, revision, session
+        self.sent = self.received = 0
+        self._outgoing = deque()
+        self._send_lock = Lock()
+        self._incoming = Queue(MAX_RECEIVE_FRAMES)
+        self._closed = Event()
+        self._error = None
+        self._worker = Thread(target=self._run, args=(sock, session), daemon=True)
+        self._worker.start()
+
+    def _check(self):
+        if self._error is not None:
+            raise self._error
+        if self._closed.is_set():
+            raise LinkError('Command connection closed')
+
+    def send(self, kind, **data):
+        self._check()
+        with self._send_lock:
+            if kind in ('state', 'progress') and self._outgoing and self._outgoing[-1][0] == kind:
+                # The worker has not assigned this snapshot its TCP sequence yet.
+                self._outgoing[-1] = (kind, data)
+            else:
+                if len(self._outgoing) == MAX_QUEUE:
+                    raise LinkError('Command send queue full')
+                self._outgoing.append((kind, data))
+                self.sent += 1
+            return self.sent
+
+    def poll(self):
+        self._check()
+        frames = []
+        for _ in range(MAX_RECEIVE_FRAMES):
+            try:
+                self.received, self.session, frame = self._incoming.get_nowait()
+            except Empty:
+                break
+            frames.append(frame)
+        return frames
+
+    def _run(self, sock, session):
+        try:
+            link = Link(sock, self.robot, self.revision, session)
+            while not self._closed.is_set():
+                for _ in range(MAX_QUEUE - len(link.outgoing)):
+                    with self._send_lock:
+                        if not self._outgoing:
+                            break
+                        kind, data = self._outgoing.popleft()
+                    link.send(kind, **data)
+                frames = link.poll(MAX_RECEIVE_FRAMES - self._incoming.qsize())
+                for sequence, frame in enumerate(frames, link.received - len(frames) + 1):
+                    self._incoming.put_nowait((sequence, link.session, frame))
+                self._closed.wait(.004)
+        except (OSError, LinkError) as error:
+            self._error = error
+        finally:
+            sock.close()
+
+    def close(self):
+        self._closed.set()
+
+    def join(self):
+        self._worker.join()
+
+
+class CommandListener:
+    """Accept on a worker and hold at most one connection awaiting a session."""
+
+    def __init__(self, listener):
+        self._listener = listener
+        self._pending = Queue(1)
+        self._closed = Event()
+        self._error = None
+        self._worker = Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def accept(self):
+        if self._error is not None:
+            raise self._error
+        try:
+            return self._pending.get_nowait()
+        except Empty:
+            raise BlockingIOError from None
+
+    def _run(self):
+        try:
+            while not self._closed.is_set():
+                if not self._pending.full():
+                    try:
+                        connection = self._listener.accept()
+                    except BlockingIOError:
+                        pass
+                    else:
+                        self._pending.put_nowait(connection)
+                self._closed.wait(.01)
+        except OSError as error:
+            self._error = error
+        finally:
+            self._listener.close()
+            if not self._pending.empty():
+                self._pending.get_nowait()[0].close()
+
+    def close(self):
+        self._closed.set()
+        self._worker.join()

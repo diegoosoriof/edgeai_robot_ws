@@ -47,8 +47,11 @@ def launch_part2(context, share, description_share):
     single_edge = edge_mode and num_robots == 1
     config = load_mission_config(config_path, description_share, None if single_edge or profile_path else num_robots)
     domains = {}
+    telemetry_endpoint = None
     if profile_path:
-        entries = read_profile(Path(profile_path).expanduser())
+        profile = read_profile(Path(profile_path).expanduser())
+        entries = profile.entries
+        telemetry_endpoint = profile.telemetry_endpoint
         config['robots'], endpoints = resolve_fleet(config, entries)
         if len(endpoints) != num_robots:
             raise ValueError('num_robots must match the enabled fleet profile count')
@@ -64,6 +67,14 @@ def launch_part2(context, share, description_share):
         base_port = development_port(value('bridge_port'))
         endpoints = {robot: (value('bridge_host'), development_port(base_port + index))
                      for index, robot in enumerate(config['robots'])}
+    fixture_port = value('organizer_odom_fixture_port')
+    if fixture_port:
+        if mode != 'edge_bridge':
+            raise ValueError('organizer_odom_fixture_port requires mission_mode:=edge_bridge')
+        fixture_port = development_port(fixture_port)
+        if fixture_port in {port for _, port in endpoints.values()} or (
+                telemetry_endpoint is not None and fixture_port == telemetry_endpoint[1]):
+            raise ValueError('Organizer odometry fixture port must be separate from team transport endpoints')
     leader = next(iter(config['robots']))
     environments = {robot: {'ROS_DOMAIN_ID': str(domains[robot])} if domains else {} for robot in config['robots']}
     temporary = tempfile.TemporaryDirectory(prefix='edgeai_part2_')
@@ -171,6 +182,8 @@ def launch_part2(context, share, description_share):
                  name='rescue_gazebo_bridge' if single_edge else f'rescue_gazebo_bridge_{robot}',
                  output='screen', additional_env=environments[robot], parameters=settings+[{
                      'robot_name': robot, 'bridge_host': endpoints[robot][0], 'bridge_port': endpoints[robot][1],
+                     'telemetry_port': telemetry_endpoint[1] if telemetry_endpoint is not None else 0,
+                     'organizer_odom_fixture_port': fixture_port or 0,
                      'publish_fleet_progress': robot == leader,
                      **traffic_settings,
                  }])
@@ -258,6 +271,8 @@ def generate_launch_description():
         DeclareLaunchArgument('bridge_port', default_value=str(DEFAULT_PORT)),
         DeclareLaunchArgument('fleet_profile', default_value='',
                               description='Optional edge_bridge fleet profile for endpoints and independent ROS domains'),
+        DeclareLaunchArgument('organizer_odom_fixture_port', default_value='',
+                              description='Optional local POST /odom fixture on an unreserved port'),
         DeclareLaunchArgument('llm_api_base', default_value='http://127.0.0.1:8000/v1',
                               description='OpenAI-compatible endpoint of the LLM on the GPU edge node'),
         DeclareLaunchArgument('llm_model', default_value='', description='Model name; empty selects the first served model'),

@@ -5,14 +5,16 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from threading import Event
+import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from edgeai_rescue.edge_client import NetworkFleetAdapter
+from edgeai_rescue.edge_client import NetworkFleetAdapter, NetworkRobotAdapter
 from edgeai_rescue.edge_coordinator import NavigationGoal
-from edgeai_rescue.edge_wire import (Link, LinkError, MAX_FRAME, WIRE_VERSION, map_revision,
+from edgeai_rescue.edge_wire import (CommandConnection, Link, LinkError, MAX_FRAME, MAX_QUEUE, WIRE_VERSION, map_revision,
                                     unpack_backup, unpack_observation, unpack_progress)
 from edgeai_rescue.gazebo_bridge import CommandLease, GazeboBridgeNode
 from edgeai_rescue.geometry import OccupancyGrid, Pose2D
@@ -71,6 +73,68 @@ def test_wire_requires_same_map_and_run(link_pair):
     assert map_revision(a, 'map') != map_revision(OccupancyGrid([[0, 0], [-1, 0]], .025), 'map')
 
 
+def test_fleet_stop_before_handshake_follows_hello():
+    left, right = socket.socketpair()
+    with left, right:
+        bridge = Link(left, 'robot2', 'map-hash', 'session')
+        edge = Link(right, 'robot2', 'map-hash')
+        peer = NetworkRobotAdapter(edge, lambda *args, **kwargs: None)
+        peer.stop('robot2')
+        assert not edge.outgoing
+        bridge.send('hello')
+        bridge.poll()
+        peer.poll()
+        edge.poll()
+        assert bridge.poll() == [('hello', {}), ('stop', {'reason': 'Coordinator locked motion'})]
+
+
+def test_wire_drains_a_burst_in_bounded_batches(link_pair):
+    bridge, edge = link_pair
+    expected = [('cancel', {'id': index + 1}) for index in range(MAX_QUEUE)]
+    for kind, data in expected:
+        edge.send(kind, **data)
+    edge.poll()
+    batches = [bridge.poll(3) for _ in expected]
+    assert all(len(batch) <= 3 for batch in batches)
+    assert [frame for batch in batches for frame in batch] == expected
+
+
+@pytest.mark.parametrize('kind', ['state', 'progress'])
+def test_tcp_worker_replaces_unsent_snapshot_without_reordering_commands(monkeypatch, kind):
+    left, right = socket.socketpair()
+    waiting, release = Event(), Event()
+    poll = Link.poll
+
+    def pause_worker(link, *args):
+        if link.socket is left:
+            waiting.set()
+            release.wait(timeout=3.)
+        return poll(link, *args)
+
+    monkeypatch.setattr(Link, 'poll', pause_worker)
+    bridge = CommandConnection(left, 'robot2', 'map-hash', 'session')
+    edge = Link(right, 'robot2', 'map-hash')
+    try:
+        assert waiting.wait(timeout=3.)
+        assert bridge.send('hello') == 1
+        assert all(bridge.send(kind, clock=tick) == 2 for tick in range(MAX_QUEUE * 2))
+        assert bridge.send('stop', reason='operator') == 3
+        assert bridge.send(kind, clock=MAX_QUEUE * 2) == 4
+        release.set()
+        received = []
+        deadline = time.monotonic() + 3.
+        while len(received) < 4 and time.monotonic() < deadline:
+            received.extend(edge.poll())
+            time.sleep(.005)
+        assert received == [('hello', {}), (kind, {'clock': MAX_QUEUE * 2 - 1}),
+                            ('stop', {'reason': 'operator'}), (kind, {'clock': MAX_QUEUE * 2})]
+    finally:
+        release.set()
+        bridge.close()
+        bridge.join()
+        edge.close()
+
+
 def test_wall_clock_lease_expires_while_simulation_clock_is_constant():
     lease = CommandLease(10.)
     lease.states.append((2, 10.1))
@@ -86,13 +150,30 @@ def test_wall_clock_lease_expires_while_simulation_clock_is_constant():
         lease.renew({**progress, 'seen': 3}, 11.23)
 
 
+def test_delayed_progress_does_not_renew_the_bridge_lease():
+    lease = CommandLease(10.)
+    lease.states.append((2, 10.1))
+    bridge = SimpleNamespace(lease=lease, max_gap=.5,
+                             config={'robots': {'robot2': {}}, 'targets': {}})
+    progress = {'seen': 2, 'clock': 3., 'state': 'EXECUTING', 'moving_robots': ['robot2'],
+                'active': {}, 'run_id': 'run'}
+    deadline = lease.deadline
+    GazeboBridgeNode.handle_frame(bridge, 'progress', progress, 3.6, 10.2)
+    assert lease.deadline == deadline and lease.progress is None
+    with pytest.raises(LinkError, match='Wrong simulation epoch'):
+        GazeboBridgeNode.handle_frame(bridge, 'progress', {**progress, 'clock': 3.7}, 3.6, 10.2)
+    fresh = {**progress, 'clock': 3.6}
+    GazeboBridgeNode.handle_frame(bridge, 'progress', fresh, 3.6, 10.2)
+    assert lease.deadline == 11.2 and lease.progress == fresh
+
+
 def test_bridge_rejects_unarmed_goals_and_ignores_duplicate_command_ids():
     dispatched, events = [], []
     lease = CommandLease(10.)
     lease.states.append((2, 10.1))
     bridge = SimpleNamespace(robot='robot2', config={'map_frame': 'map'}, armed=False, fault=None, lease=lease,
                              adapter=SimpleNamespace(pending=None, in_flight=False, dispatch=dispatched.append),
-                             last_goal=0, record=lambda event, **values: events.append(event))
+                             last_goal=0, run_id='run', record=lambda event, **values: events.append(event))
     goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
     with pytest.raises(LinkError, match='authorization'):
         GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.2)
@@ -100,7 +181,7 @@ def test_bridge_rejects_unarmed_goals_and_ignores_duplicate_command_ids():
     GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.2)
     GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.3)
     assert len(dispatched) == 1
-    assert events == ['duplicate_goal_ignored']
+    assert events == ['command_rx', 'duplicate_goal_ignored']
 
 
 def test_bridge_reconnect_creates_a_fresh_disarmed_session():
@@ -115,9 +196,13 @@ def test_bridge_reconnect_creates_a_fresh_disarmed_session():
         GazeboBridgeNode.accept(bridge, 10.)
         assert bridge.link.session == bridge.run_id != 'previous-session'
         assert not bridge.armed and bridge.fault is None and bridge.last_goal == 0
-        goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
-        with pytest.raises(LinkError, match='authorization'):
-            GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.1)
+        try:
+            goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
+            with pytest.raises(LinkError, match='authorization'):
+                GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.1)
+        finally:
+            bridge.link.close()
+            bridge.link.join()
 
 
 def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
@@ -126,6 +211,7 @@ def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
     lease.states.append((2, 10.1))
     bridge = SimpleNamespace(robot='robot2', config={'map_frame': 'map', 'executor': {'departure_distance': .4}},
                              armed=False, fault=None, lease=lease, last_goal=0, traffic_enabled=False,
+                             run_id='run', record=lambda *args, **kwargs: None,
                              adapter=SimpleNamespace(pending=None, in_flight=False, dispatch=dispatched.append))
     command = {'seen': 2, 'id': 1, 'frame': 'map', 'distance': .4}
     with pytest.raises(LinkError, match='Invalid departure'):

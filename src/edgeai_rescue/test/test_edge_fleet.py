@@ -12,7 +12,8 @@ import yaml
 from edgeai_rescue.edge_client import main
 from edgeai_rescue.edge_demo import load_reference_map
 from edgeai_rescue.edge_fleet import LOOPBACK, load_profile
-from edgeai_rescue.edge_wire import Link, LinkError, ORGANIZER_PORTS, map_revision
+from edgeai_rescue.edge_wire import Link, LinkError, ORGANIZER_PORTS, WIRE_VERSION, map_revision
+from edgeai_rescue.http_telemetry import HttpPublisher, STATE_PATH
 
 
 IDS = ('atlas', 'Rhea', 'field_3', 'field_4')
@@ -42,7 +43,6 @@ def inputs(tmp_path):
                     'pair': {'slots': [[2.15, 2.8, 0.], [2.85, 2.8, 0.]]}},
         'localization': {'ready_samples': 2, 'max_observation_gap': .5, 'max_tf_age': .5,
                          'max_pose_age': .5, 'max_scan_age': .5, 'max_xy_variance': .02, 'max_yaw_variance': .1},
-        'executor': {'clock_stall_timeout': .2},
     })
     (tmp_path/'map.pgm').write_bytes(b'P5\n24 24\n255\n' + b'\xfe' * (24 * 24))
     map_path = tmp_path/'map.yaml'
@@ -54,35 +54,47 @@ def inputs(tmp_path):
     return args, starts, map_revision(load_reference_map(map_path), 'map')
 
 
-def fleet_profile(path, robots, addresses):
-    return dump(path, {'version': 1, 'transport': 'simulation_tcp',
-                       'robots': [{'id': robot, 'control_endpoint': f'{host}:{port}', 'ros_domain_id': 86 + i}
-                                  for i, (robot, (host, port)) in enumerate(zip(robots, addresses))]})
+def fleet_profile(path, robots, addresses, telemetry=None):
+    profile = {'version': 1, 'transport': 'simulation_tcp',
+               'robots': [{'id': robot, 'control_endpoint': f'{host}:{port}', 'ros_domain_id': 86 + i}
+                          for i, (robot, (host, port)) in enumerate(zip(robots, addresses))]}
+    if telemetry is not None:
+        profile.update(transport='simulation_http_tcp', telemetry_endpoint=f'{telemetry[0]}:{telemetry[1]}')
+    return dump(path, profile)
+
+
+def development_socket(stack):
+    while True:
+        listener = stack.enter_context(socket.socket())
+        listener.bind((LOOPBACK, 0))
+        if listener.getsockname()[1] not in ORGANIZER_PORTS:
+            return listener
+        listener.close()
 
 
 @contextmanager
-def bridges(robots, starts, revision, fault=None):
+def bridges(robots, starts, revision, fault=None, split=False):
     """Provide one session per robot and a shared synthetic verification clock."""
     stopped = Event()
     trace = []
     errors = []
     with ExitStack() as stack:
+        telemetry = None
         listeners = []
         for _ in robots:
-            while True:
-                listener = stack.enter_context(socket.socket())
-                listener.bind((LOOPBACK, 0))
-                if listener.getsockname()[1] not in ORGANIZER_PORTS:
-                    break
-                listener.close()
+            listener = development_socket(stack)
             listener.listen()
             listener.settimeout(3.)
             listeners.append(listener)
+        if split:
+            reserved = development_socket(stack)
+            telemetry = reserved.getsockname()
+            reserved.close()
 
         def serve():
             try:
                 with ExitStack() as connections:
-                    peers = {}
+                    peers, publishers = {}, {}
                     for robot, listener in zip(robots, listeners):
                         sock, _ = listener.accept()
                         connections.enter_context(sock)
@@ -90,6 +102,10 @@ def bridges(robots, starts, revision, fault=None):
                         link = Link(sock, name, revision, f'session-{robot}')
                         link.send('hello')
                         peers[robot] = link
+                        if telemetry is not None:
+                            publisher = HttpPublisher(telemetry, STATE_PATH)
+                            publishers[robot] = publisher
+                            connections.callback(publisher.close)
                     trace.append(('connected_sessions', tuple(peers)))
                     active, positions, reported_at = {}, {}, {}
                     activated = set()
@@ -151,8 +167,16 @@ def bridges(robots, starts, revision, fault=None):
                                 if target_fault and fault == 'missing':
                                     observation = None
                                 armed = tick >= (9 if robot == robots[-1] else 4)
-                                link.send('state', clock=clock, armed=armed, fault=None,
-                                          observation=observation, action=action)
+                                state = {'clock': clock, 'armed': armed, 'fault': None,
+                                         'observation': observation, 'action': action}
+                                if telemetry is None:
+                                    link.send('state', **state)
+                                elif not (target_fault and fault == 'http_loss'):
+                                    publishers[robot].publish({
+                                        'version': WIRE_VERSION, 'robot': robot, 'map': revision,
+                                        'session': link.session, 'produced': time.monotonic(), 'state': state,
+                                        'seq': fault_at - 1 if target_fault and fault == 'replay' else tick,
+                                    })
                             except (LinkError, OSError):
                                 peers.pop(robot)
                         time.sleep(.01)
@@ -162,7 +186,7 @@ def bridges(robots, starts, revision, fault=None):
         thread = Thread(target=serve, daemon=True)
         thread.start()
         try:
-            yield [listener.getsockname() for listener in listeners], trace
+            yield [listener.getsockname() for listener in listeners], trace, telemetry
         finally:
             stopped.set()
             thread.join(timeout=4.)
@@ -170,13 +194,13 @@ def bridges(robots, starts, revision, fault=None):
             assert not errors, errors
 
 
-def execute(tmp_path, inputs, robots, *, fault=None, targets=None):
+def execute(tmp_path, inputs, robots, *, fault=None, targets=None, split=False):
     args, starts, revision = inputs
     tasks = [{'target': target} for target in (targets or [f'rescue{i}' for i, _ in enumerate(robots)])]
     plan = dump(tmp_path/'plan.yaml', {'tasks': tasks, 'stationarity': {
         'max_age': .25, 'max_linear_speed': .01, 'max_angular_speed': .02}})
-    with bridges(robots, starts, revision, fault) as (addresses, trace):
-        profile = fleet_profile(tmp_path/'fleet.yaml', robots, addresses)
+    with bridges(robots, starts, revision, fault, split) as (addresses, trace, telemetry):
+        profile = fleet_profile(tmp_path/'fleet.yaml', robots, addresses, telemetry)
         status = main([*args, '--fleet', profile, '--plan', plan])
     log = next((tmp_path/'evidence').glob('*.jsonl'))
     records = [json.loads(line) for line in log.read_text().splitlines()]
@@ -185,9 +209,10 @@ def execute(tmp_path, inputs, robots, *, fault=None, targets=None):
 
 
 @pytest.mark.parametrize('count', [1, 2, 3, 4])
-def test_fleet_connects_routes_and_completes(count, tmp_path, inputs):
+@pytest.mark.parametrize('split', [False, True], ids=['tcp', 'split'])
+def test_fleet_connects_routes_and_completes(count, split, tmp_path, inputs):
     robots = IDS[:count]
-    status, summary, records, trace = execute(tmp_path, inputs, robots)
+    status, summary, records, trace = execute(tmp_path, inputs, robots, split=split)
     assert status == 0 and summary['state'] == 'COMPLETED'
     assert {row['robot'] for row in records if row['event'] == 'connected'} == set(robots)
     assert len({row['session'] for row in records if row['event'] == 'connected'}) == count
@@ -208,8 +233,9 @@ def test_one_robot_completes_independent_rescue_and_records_infeasible_pair(tmp_
     assert [event[2]['label'] for event in trace if event[0] == 'goal'] == ['task1:slot0']
 
 
-def test_two_peers_complete_a_simultaneous_stationary_hold(tmp_path, inputs):
-    status, summary, records, _ = execute(tmp_path, inputs, IDS[:2], targets=['pair'])
+@pytest.mark.parametrize('split', [False, True], ids=['tcp', 'split'])
+def test_two_peers_complete_a_simultaneous_stationary_hold(split, tmp_path, inputs):
+    status, summary, records, _ = execute(tmp_path, inputs, IDS[:2], targets=['pair'], split=split)
     assert status == 0
     assert summary['tasks']['task1']['participants'] == sorted(IDS[:2])
     assert any(row['event'] == 'verification' and row['targets']['pair']['held_seconds'] >= 10.
@@ -221,6 +247,11 @@ def test_two_peers_complete_a_simultaneous_stationary_hold(tmp_path, inputs):
     ('stale', 'stale'), ('missing', 'stale'), ('future', 'stamp'), ('clock', 'clock stopped'),
 ])
 def test_fleet_stops_on_bad_link_or_observations(fault, reason, tmp_path, inputs):
+    if fault == 'clock':
+        mission_path = tmp_path/'mission.yaml'
+        mission = yaml.safe_load(mission_path.read_text())
+        mission['executor'] = {'clock_stall_timeout': .2}
+        dump(mission_path, mission)
     status, summary, records, trace = execute(tmp_path, inputs, IDS, fault=fault)
     assert status == 1 and summary['state'] == 'STOPPED'
     assert reason in summary['reason']
@@ -232,6 +263,22 @@ def test_fleet_stops_on_bad_link_or_observations(fault, reason, tmp_path, inputs
         assert not any(row['event'] == 'dispatch' for row in records)
     else:
         assert {row[1] for row in trace if row[0] == 'cancel'} >= set(IDS[:-1])
+
+
+@pytest.mark.parametrize('fault, reason', [
+    ('http_loss', 'stream timed out'), ('replay', 'stream timed out'),
+    ('disconnect', 'field_4:'), ('stale', 'stale'), ('future', 'stamp'),
+])
+def test_split_fleet_stops_when_either_channel_fails(fault, reason, tmp_path, inputs):
+    status, summary, records, trace = execute(tmp_path, inputs, IDS, fault=fault, split=True)
+    assert status == 1 and summary['state'] == 'STOPPED'
+    assert reason in summary['reason']
+    assert {row[1] for row in trace if row[0] == 'goal'} == set(IDS)
+    assert {row[1] for row in trace if row[0] == 'cancel'} >= set(IDS[:-1])
+    assert {row[1] for row in trace if row[0] == 'stop'} >= set(IDS[:-1])
+    if fault in ('http_loss', 'replay'):
+        assert any(row['event'] == 'link_lost' and row['robot'] == 'field_4'
+                   and row['reason'] == 'Bridge observation stream timed out' for row in records)
 
 
 @pytest.mark.parametrize('change', ['duplicate_id', 'duplicate_port', 'duplicate_domain', 'reserved_port',

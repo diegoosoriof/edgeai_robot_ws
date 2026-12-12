@@ -6,9 +6,13 @@ import socket
 import time
 import uuid
 
-from .edge_wire import (DEFAULT_PORT, HANDSHAKE_SECONDS, LEASE_SECONDS, Link, LinkError, development_port, fields,
-                        identifier, map_revision, pack_observation, positive_int, unpack_backup, unpack_goal, unpack_progress)
+from .edge_fleet import LOOPBACK
+from .edge_wire import (DEFAULT_PORT, HANDSHAKE_SECONDS, LEASE_SECONDS, WIRE_VERSION, CommandConnection, CommandListener,
+                        LinkError, development_port, fields, identifier, map_revision, pack_observation, positive_int,
+                        unpack_backup, unpack_goal, unpack_progress)
 from .gazebo_edge import GazeboRosNode, occupancy_grid, run_ros_node
+from .http_telemetry import HttpPublisher, STATE_PATH
+from .ros_support import yaw
 
 
 class CommandLease:
@@ -40,19 +44,42 @@ class GazeboBridgeNode(GazeboRosNode):
         super().__init__('rescue_gazebo_bridge', 'edge_bridge.jsonl')
         host = self.declare_parameter('bridge_host', '127.0.0.1').value
         port = development_port(self.declare_parameter('bridge_port', DEFAULT_PORT).value)
+        telemetry_port = self.declare_parameter('telemetry_port', 0).value
+        fixture_port = self.declare_parameter('organizer_odom_fixture_port', 0).value
+        if telemetry_port and host != LOOPBACK:
+            raise ValueError('Split simulation command endpoints must be loopback')
+        telemetry_port = development_port(telemetry_port) if telemetry_port else None
+        fixture_port = development_port(fixture_port) if fixture_port else None
         self.publish_fleet_progress = self.declare_parameter('publish_fleet_progress', True).value
         socket.inet_pton(socket.AF_INET, host)
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind((host, port))
-        self.listener.listen(1)
-        self.listener.setblocking(False)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            listener.listen(1)
+            listener.setblocking(False)
+        except OSError:
+            listener.close()
+            raise
+        self.listener = CommandListener(listener)
+        self.telemetry = HttpPublisher((LOOPBACK, telemetry_port), STATE_PATH) if telemetry_port else None
+        self.fixture_odom = HttpPublisher((LOOPBACK, fixture_port), '/odom') if fixture_port else None
         self.link = self.lease = self.revision = self.fault = self.action_session = None
         self.armed = False
         self.last_goal = 0
         self.run_id = ''
         self.last_clock = 0.
         self.record('listening', host=host, port=port)
+
+    def on_odom(self, message):
+        super().on_odom(message)
+        if self.fixture_odom is not None and self.odom is not None:
+            try:
+                heading = yaw(message.pose.pose.orientation)
+            except ValueError:
+                return
+            self.fixture_odom.publish({'robot_id': self.robot, 'x': self.odom['x'],
+                                       'y': self.odom['y'], 'yaw': heading})
 
     def on_map(self, message):
         try:
@@ -106,9 +133,10 @@ class GazeboBridgeNode(GazeboRosNode):
         except BlockingIOError:
             return
         self.run_id = uuid.uuid4().hex
-        self.link = Link(conn, self.robot, self.revision, self.run_id)
+        self.link = CommandConnection(conn, self.robot, self.revision, self.run_id)
         self.lease = CommandLease(wall)
         self.armed, self.fault, self.last_goal = False, None, 0
+        self.telemetry_sequence = 0
         self.link.send('hello')
         self.record('connected_disarmed', session=self.run_id)
 
@@ -122,9 +150,11 @@ class GazeboBridgeNode(GazeboRosNode):
                     or any(target not in self.config['targets'] or not set(robots) <= self.config['robots'].keys()
                            for target, robots in progress['active'].items())):
                 raise LinkError('Wrong mission run or active rescue assignment')
-            if progress['clock'] > now or now - progress['clock'] > self.max_gap:
-                raise LinkError('Wrong simulation epoch or stale progress clock')
-            self.lease.renew(progress, wall)
+            if progress['clock'] > now:
+                raise LinkError('Wrong simulation epoch')
+            # A delayed heartbeat cannot unlock motion or extend the lease.
+            if now - progress['clock'] <= self.max_gap:
+                self.lease.renew(progress, wall)
         elif kind in ('goal', 'backup'):
             frame = self.config['map_frame']
             if kind == 'backup':
@@ -143,6 +173,7 @@ class GazeboBridgeNode(GazeboRosNode):
             if self.adapter.pending is not None or (self.adapter.in_flight and not self.adapter.job.cancel_requested):
                 raise LinkError('A prior goal must be canceled or terminal before replacement')
             self.last_goal = goal.id
+            self.record('command_rx', goal_id=goal.id, session=self.run_id)
             self.adapter.dispatch(goal)
         elif kind == 'cancel':
             fields(data, 'id')
@@ -168,9 +199,20 @@ class GazeboBridgeNode(GazeboRosNode):
             action = {'id': self.adapter.goal.id, 'status': job.status,
                       'uuid': bytes(job.handle.goal_id.uuid).hex() if job.handle else None,
                       'distance_remaining': self.adapter.distance_remaining, 'traffic_waiting': waiting}
-        seq = self.link.send('state', clock=now, armed=self.armed, fault=self.fault,
-                             observation=pack_observation(observation), action=action)
-        self.lease.states.append((seq, wall))
+        state = {'clock': now, 'armed': self.armed, 'fault': self.fault,
+                 'observation': pack_observation(observation), 'action': action}
+        if self.telemetry is None:
+            seq = self.link.send('state', **state)
+        else:
+            self.telemetry_sequence += 1
+            seq = self.telemetry_sequence
+            self.telemetry.publish({'version': WIRE_VERSION, 'robot': self.robot, 'map': self.revision,
+                                    'session': self.run_id, 'seq': seq, 'produced': wall, 'state': state})
+        if self.lease.states and self.lease.states[-1][0] == seq:
+            self.lease.states[-1] = (seq, wall)
+        else:
+            self.lease.states.append((seq, wall))
+        self.record('telemetry_tx', session=self.run_id, sequence=seq, produced=wall)
 
     def tick(self):
         now = self.get_clock().now().nanoseconds * 1e-9
@@ -221,7 +263,11 @@ class GazeboBridgeNode(GazeboRosNode):
     def destroy_node(self):
         if self.link is not None:
             self.link.close()
+            self.link.join()
         self.listener.close()
+        for publisher in (self.telemetry, self.fixture_odom):
+            if publisher is not None:
+                publisher.close()
         return super().destroy_node()
 
 

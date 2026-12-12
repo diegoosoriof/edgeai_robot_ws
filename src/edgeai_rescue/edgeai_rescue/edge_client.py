@@ -15,10 +15,11 @@ import yaml
 from .configuration import load_mission_config
 from .edge_coordinator import BackupGoal, EdgeCoordinator
 from .edge_demo import load_reference_map
-from .edge_fleet import LOOPBACK, load_profile, resolve_fleet
-from .edge_wire import (DEFAULT_PORT, HANDSHAKE_SECONDS, LEASE_SECONDS, Link, LinkError, development_port,
+from .edge_fleet import LOOPBACK, read_profile, resolve_fleet
+from .edge_wire import (DEFAULT_PORT, HANDSHAKE_SECONDS, LEASE_SECONDS, CommandConnection, LinkError, development_port,
                         fields, identifier, map_revision, real, unpack_observation)
 from .geometry import Pose2D, polygon_at, polygons_overlap, target_slots
+from .http_telemetry import TelemetryReceiver
 from .instruction_interpreter import append_evidence, interpret_instruction
 from .llm_client import LLMClient
 from .mission_plan import target_catalog
@@ -27,11 +28,13 @@ from .mission_plan import target_catalog
 class NetworkRobotAdapter:
     """Track one robot's socket, lease, observations and navigation results."""
 
-    def __init__(self, link, record):
+    def __init__(self, link, record, telemetry=None):
         self.link, self.record = link, record
+        self.telemetry = telemetry
         self.clock = 0.
         self.action = self.fault = None
         self.armed = self.closed = False
+        self.stop_pending = False
         self.last_state_seq = 0
         self.observation_stamp = 0.
         self.samples = {}
@@ -39,44 +42,64 @@ class NetworkRobotAdapter:
 
     def poll(self):
         received = self.link.poll()
-        for kind, data in received:
+        updated = False
+        for sequence, (kind, data) in enumerate(received, self.link.received - len(received) + 1):
             if kind == 'hello':
                 fields(data, '')
+                if self.telemetry is not None:
+                    self.telemetry.register(self.link.robot, self.link.revision, self.link.session)
                 self.link.send('hello')
+                if self.stop_pending:
+                    self.stop(self.link.robot)
                 self.record('connected', robot=self.link.robot, session=self.link.session, map_revision=self.link.revision)
                 continue
-            if kind != 'state':
+            if kind != 'state' or self.telemetry is not None:
                 raise LinkError('Unexpected bridge message')
-            fields(data, 'clock armed fault observation action')
-            if (not real(data['clock']) or data['clock'] < self.clock or type(data['armed']) is not bool
-                    or not (data['fault'] is None or identifier(data['fault']))):
-                raise LinkError('Invalid or regressed bridge state')
-            observation = unpack_observation(data['observation'], data['action'])
-            if self.armed != data['armed']:
-                self.record('authorization', robot=self.link.robot, time=data['clock'], armed=data['armed'])
-            self.clock, self.armed, self.fault = data['clock'], data['armed'], data['fault']
-            if data['action'] != self.action and data['action'] is not None:
-                event = ('action_status' if self.action is None or any(
-                    self.action[key] != data['action'][key] for key in ('id', 'status', 'uuid')) else 'feedback')
-                self.record(event, robot=self.link.robot, time=self.clock, **data['action'])
-            self.action = data['action']
-            if observation is None:
-                self.samples.clear()
-            else:
-                if not 0. < observation.stamp <= self.clock or observation.stamp < self.observation_stamp:
-                    raise LinkError('Invalid or regressed bridge observation stamp')
-                self.observation_stamp = observation.stamp
-                self.samples[observation.stamp] = observation
-                if len(self.samples) > 16:
-                    del self.samples[next(iter(self.samples))]
-                self.record('observation', robot=self.link.robot, time=self.clock, stamp=observation.stamp,
-                            estimate=vars(observation.estimate.pose), localized=observation.localized,
-                            available=observation.available,
-                            velocity=vars(observation.velocity) if observation.velocity else None)
-        if received and received[-1][0] == 'state':
-            self.last_state_seq = self.link.received
-            return True
-        return False
+            self.accept_state(sequence, data)
+            updated = True
+        if self.telemetry is not None:
+            for packet in self.telemetry.drain(self.link.robot):
+                if time.monotonic() - packet['produced'] < LEASE_SECONDS:
+                    self.accept_state(packet['seq'], packet['state'])
+                    updated = True
+        return updated
+
+    def accept_state(self, sequence, data):
+        fields(data, 'clock armed fault observation action')
+        if (sequence <= self.last_state_seq or not real(data['clock']) or data['clock'] < self.clock
+                or type(data['armed']) is not bool or not (data['fault'] is None or identifier(data['fault']))):
+            raise LinkError('Invalid or regressed bridge state')
+        observation = unpack_observation(data['observation'], data['action'])
+        if observation is not None and (not 0. < observation.stamp <= data['clock']
+                                        or observation.stamp < self.observation_stamp):
+            raise LinkError('Invalid or regressed bridge observation stamp')
+        if self.armed != data['armed']:
+            self.record('authorization', robot=self.link.robot, time=data['clock'], armed=data['armed'])
+        self.clock, self.armed, self.fault = data['clock'], data['armed'], data['fault']
+        self.last_state_seq = sequence
+        self.record('telemetry_rx', robot=self.link.robot, session=self.link.session, sequence=sequence,
+                    time=self.clock, observation_age=self.clock - observation.stamp if observation else None)
+        if data['action'] != self.action and data['action'] is not None:
+            event = ('action_status' if self.action is None or any(
+                self.action[key] != data['action'][key] for key in ('id', 'status', 'uuid')) else 'feedback')
+            self.record(event, robot=self.link.robot, time=self.clock, **data['action'])
+        self.action = data['action']
+        if observation is None:
+            self.samples.clear()
+        else:
+            self.observation_stamp = observation.stamp
+            self.samples[observation.stamp] = observation
+            if len(self.samples) > 16:
+                del self.samples[next(iter(self.samples))]
+            self.record('observation', robot=self.link.robot, time=self.clock, stamp=observation.stamp,
+                        estimate=vars(observation.estimate.pose), localized=observation.localized,
+                        available=observation.available,
+                        velocity=vars(observation.velocity) if observation.velocity else None)
+
+    def close(self):
+        self.link.close()
+        if self.telemetry is not None:
+            self.telemetry.unregister(self.link.robot)
 
     def dispatch(self, goal):
         if isinstance(goal, BackupGoal):
@@ -93,7 +116,9 @@ class NetworkRobotAdapter:
 
     def stop(self, robot):
         if not self.closed:
-            self.link.send('stop', reason='Coordinator locked motion')
+            self.stop_pending = self.link.session is None
+            if not self.stop_pending:
+                self.link.send('stop', reason='Coordinator locked motion')
 
     def progress(self, mission, run_id):
         state = mission.state.name if mission else 'WAITING_FOR_PLAN'
@@ -141,7 +166,7 @@ class NetworkFleetAdapter:
         peer = self.peers[robot]
         if not peer.closed:
             peer.closed = True
-            peer.link.close()
+            peer.close()
             peer.record('link_lost', robot=robot, time=peer.clock, reason=reason)
 
 
@@ -215,7 +240,7 @@ def run_coordinator(coordinator, fleet, record, clock_timeout):
                 terminal_at = time.monotonic()
     finally:
         for peer in peers.values():
-            peer.link.close()
+            peer.close()
     return mission.summary()
 
 
@@ -304,8 +329,11 @@ def main(argv=None):
         parser.error('--fleet requires an explicit --plan or --instruction')
     try:
         config = load_mission_config(args.mission_config, args.arena_share)
+        telemetry_endpoint = None
         if args.fleet:
-            config['robots'], endpoints = load_profile(args.fleet, config)
+            profile = read_profile(args.fleet)
+            config['robots'], endpoints = resolve_fleet(config, profile.entries)
+            telemetry_endpoint = profile.telemetry_endpoint
         else:
             selected = args.endpoint or [(args.robot or 'robot2', (args.host or LOOPBACK, args.port or DEFAULT_PORT))]
             for _, (host, _) in selected:
@@ -368,19 +396,26 @@ def main(argv=None):
     evidence = args.evidence_dir / f'edge_{uuid.uuid4().hex}.jsonl'
     with evidence.open('x', buffering=1) as stream, ExitStack() as stack:
         def record(event, **data):
-            entry = json.dumps({'event': event, **data}, allow_nan=False, separators=(',', ':'))
+            entry = json.dumps({'event': event, 'monotonic': time.monotonic(), **data},
+                               allow_nan=False, separators=(',', ':'))
             stream.write(entry + '\n')
-            if event not in ('observation', 'feedback', 'verification'):
+            if event not in ('observation', 'feedback', 'verification', 'telemetry_rx'):
                 print(entry, flush=True)
 
         try:
+            telemetry = TelemetryReceiver(telemetry_endpoint) if telemetry_endpoint is not None else None
+            if telemetry is not None:
+                stack.callback(telemetry.close)
             deadline = time.monotonic() + HANDSHAKE_SECONDS
             for robot, address in endpoints.items():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.:
                     raise TimeoutError('Fleet connection deadline expired')
                 sock = stack.enter_context(socket.create_connection(address, timeout=remaining))
-                fleet.peers[robot] = NetworkRobotAdapter(Link(sock, robot, revision), record)
+                link = CommandConnection(sock, robot, revision)
+                stack.callback(link.join)
+                stack.callback(link.close)
+                fleet.peers[robot] = NetworkRobotAdapter(link, record, telemetry)
         except OSError as error:
             parser.exit(1, f'Cannot connect to the bridge: {error}\n')
         summary = run_coordinator(coordinator, fleet, record, clock_timeout)
