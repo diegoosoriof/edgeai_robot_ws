@@ -161,7 +161,7 @@ class GazeboRosNode(Node):
     def record(self, event, **values):
         self.evidence.write({'event': event, 'time': self.get_clock().now().nanoseconds * 1e-9,
                              'monotonic': time.monotonic(), **values})
-        if event != 'observation':
+        if event not in ('observation', 'telemetry_tx'):
             self.get_logger().info(f'{event}: {values}')
 
     def observation_health(self, observation, now):

@@ -127,6 +127,7 @@ def test_single_robot_keeps_lidar_collision_monitor_and_both_locks():
 @pytest.mark.parametrize('count,profile,isolated', [
     (2, 'edge_fleet_local.yaml', False), (4, 'edge_fleet_four.yaml', False),
     (4, 'edge_fleet_isolated.yaml', True),
+    (4, 'edge_fleet_http_sim.yaml', True),
 ])
 def test_bridge_launch_matches_local_fleet_profile(tmp_path, monkeypatch, count, profile, isolated):
     pkg = Path(__file__).resolve().parents[1]
@@ -143,6 +144,7 @@ def test_bridge_launch_matches_local_fleet_profile(tmp_path, monkeypatch, count,
         'map_yaml': str(pkg/'maps/rescue_reference.yaml'), 'map_image': '', 'evidence_dir': str(tmp_path),
         'gz_args': '-r -s', 'bridge_host': '127.0.0.1', 'bridge_port': str(launch.DEFAULT_PORT),
         'enable_rviz': 'true', 'fleet_profile': str(pkg/'config'/profile) if isolated else '',
+        'organizer_odom_fixture_port': '',
     })
 
     actions = launch.launch_part2(context, pkg, arena)
@@ -153,6 +155,7 @@ def test_bridge_launch_matches_local_fleet_profile(tmp_path, monkeypatch, count,
     starts, fleet = load_profile(pkg/'config'/profile, config)
     assert starts == config['robots']
     assert {bridge['robot_name']: (bridge['bridge_host'], bridge['bridge_port']) for bridge in bridges} == fleet
+    assert {bridge['telemetry_port'] for bridge in bridges} == {18872 if profile == 'edge_fleet_http_sim.yaml' else 0}
     assert sum(bridge['publish_fleet_progress'] for bridge in bridges) == 1
     assert {node.namespace for node in nodes if node.executable == 'collision_monitor'} == set(fleet)
     peer_nodes = [node for node in nodes if node.executable == 'peer_obstacles']

@@ -92,7 +92,7 @@ def test_bridge_rejects_unarmed_goals_and_ignores_duplicate_command_ids():
     lease.states.append((2, 10.1))
     bridge = SimpleNamespace(robot='robot2', config={'map_frame': 'map'}, armed=False, fault=None, lease=lease,
                              adapter=SimpleNamespace(pending=None, in_flight=False, dispatch=dispatched.append),
-                             last_goal=0, record=lambda event, **values: events.append(event))
+                             last_goal=0, run_id='run', record=lambda event, **values: events.append(event))
     goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
     with pytest.raises(LinkError, match='authorization'):
         GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.2)
@@ -100,7 +100,7 @@ def test_bridge_rejects_unarmed_goals_and_ignores_duplicate_command_ids():
     GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.2)
     GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.3)
     assert len(dispatched) == 1
-    assert events == ['duplicate_goal_ignored']
+    assert events == ['command_rx', 'duplicate_goal_ignored']
 
 
 def test_bridge_reconnect_creates_a_fresh_disarmed_session():
@@ -115,9 +115,13 @@ def test_bridge_reconnect_creates_a_fresh_disarmed_session():
         GazeboBridgeNode.accept(bridge, 10.)
         assert bridge.link.session == bridge.run_id != 'previous-session'
         assert not bridge.armed and bridge.fault is None and bridge.last_goal == 0
-        goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
-        with pytest.raises(LinkError, match='authorization'):
-            GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.1)
+        try:
+            goal = {'seen': 2, 'id': 1, 'frame': 'map', 'pose': [1.4, 4.1, 0.], 'label': 'S1'}
+            with pytest.raises(LinkError, match='authorization'):
+                GazeboBridgeNode.handle_frame(bridge, 'goal', goal, 2., 10.1)
+        finally:
+            bridge.link.close()
+            bridge.link.join()
 
 
 def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
@@ -126,6 +130,7 @@ def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
     lease.states.append((2, 10.1))
     bridge = SimpleNamespace(robot='robot2', config={'map_frame': 'map', 'executor': {'departure_distance': .4}},
                              armed=False, fault=None, lease=lease, last_goal=0,
+                             run_id='run', record=lambda *args, **kwargs: None,
                              adapter=SimpleNamespace(pending=None, in_flight=False, dispatch=dispatched.append))
     command = {'seen': 2, 'id': 1, 'frame': 'map', 'distance': .4}
     with pytest.raises(LinkError, match='Invalid departure'):

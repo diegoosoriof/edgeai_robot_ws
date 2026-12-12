@@ -4,7 +4,9 @@ from collections import deque
 from hashlib import sha256
 import json
 import math
+from queue import Empty, Full, Queue
 import struct
+from threading import Event, Thread
 
 from .edge_coordinator import BackupGoal, NavigationGoal, NavigationReport, NavigationStatus, RobotObservation
 from .geometry import Pose2D
@@ -137,6 +139,13 @@ def _unique_pairs(pairs):
     return value
 
 
+def decode_json(payload):
+    try:
+        return json.loads(payload, object_pairs_hook=_unique_pairs)
+    except (ValueError, RecursionError) as error:
+        raise LinkError('Malformed JSON') from error
+
+
 class Link:
     """One socket and one session. Each poll performs bounded, nonblocking I/O."""
 
@@ -167,10 +176,7 @@ class Link:
         return seq
 
     def _decode(self, payload):
-        try:
-            frame = json.loads(payload, object_pairs_hook=_unique_pairs)
-        except (ValueError, RecursionError) as error:
-            raise LinkError('Malformed JSON') from error
+        frame = decode_json(payload)
         fields(frame, 'version robot map session seq kind data')
         if (type(frame['version']) is not int or frame['version'] != WIRE_VERSION or frame['robot'] != self.robot
                 or frame['map'] != self.revision or not identifier(frame['session'])
@@ -211,3 +217,112 @@ class Link:
                 or any(len(line) >= MAX_FRAME for line in lines)):
             raise LinkError('Receive queue or frame too large')
         return [self._decode(line) for line in lines]
+
+
+class CommandConnection:
+    """Run the existing wire protocol on a worker with bounded mailboxes."""
+
+    def __init__(self, sock, robot, revision, session=None):
+        self.robot, self.revision, self.session = robot, revision, session
+        self.sent = self.received = 0
+        self._outgoing = Queue(MAX_QUEUE)
+        self._incoming = Queue(MAX_RECEIVE_FRAMES)
+        self._closed = Event()
+        self._error = None
+        self._worker = Thread(target=self._run, args=(sock, session), daemon=True)
+        self._worker.start()
+
+    def _check(self):
+        if self._error is not None:
+            raise self._error
+        if self._closed.is_set():
+            raise LinkError('Command connection closed')
+
+    def send(self, kind, **data):
+        self._check()
+        try:
+            self._outgoing.put_nowait((kind, data))
+        except Full as error:
+            raise LinkError('Command send queue full') from error
+        self.sent += 1
+        return self.sent
+
+    def poll(self):
+        self._check()
+        frames = []
+        for _ in range(MAX_RECEIVE_FRAMES):
+            try:
+                self.received, self.session, frame = self._incoming.get_nowait()
+            except Empty:
+                break
+            frames.append(frame)
+        return frames
+
+    def _run(self, sock, session):
+        try:
+            link = Link(sock, self.robot, self.revision, session)
+            while not self._closed.is_set():
+                for _ in range(MAX_QUEUE):
+                    try:
+                        kind, data = self._outgoing.get_nowait()
+                    except Empty:
+                        break
+                    link.send(kind, **data)
+                frames = link.poll()
+                for sequence, frame in enumerate(frames, link.received - len(frames) + 1):
+                    self._incoming.put_nowait((sequence, link.session, frame))
+                self._closed.wait(.004)
+        except Full:
+            self._error = LinkError('Command receive queue full')
+        except (OSError, LinkError) as error:
+            self._error = error
+        finally:
+            sock.close()
+
+    def close(self):
+        self._closed.set()
+
+    def join(self):
+        self._worker.join()
+
+
+class CommandListener:
+    """Accept on a worker and hold at most one connection awaiting a session."""
+
+    def __init__(self, listener):
+        self._listener = listener
+        self._pending = Queue(1)
+        self._closed = Event()
+        self._error = None
+        self._worker = Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def accept(self):
+        if self._error is not None:
+            raise self._error
+        try:
+            return self._pending.get_nowait()
+        except Empty:
+            raise BlockingIOError from None
+
+    def _run(self):
+        try:
+            while not self._closed.is_set():
+                if not self._pending.full():
+                    try:
+                        connection = self._listener.accept()
+                    except BlockingIOError:
+                        pass
+                    else:
+                        self._pending.put_nowait(connection)
+                self._closed.wait(.01)
+        except OSError as error:
+            self._error = error
+        finally:
+            self._listener.close()
+            if not self._pending.empty():
+                self._pending.get_nowait()[0].close()
+
+    def close(self):
+        self._closed.set()
+        self._worker.join()

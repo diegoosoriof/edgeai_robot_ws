@@ -65,7 +65,8 @@ The independent-domain launch reuses the same coordinator and robot bridge proto
 | `edgeai_rescue/edge_coordinator.py` | `submit_plan`, `tick`, `stop`; `RobotAdapter.observe/dispatch/cancel/stop`; timestamped observations, goal-correlated feedback, fleet safety |
 | `edgeai_rescue/edge_client.py` | Standalone CLI, map/plan input, endpoints, TCP sessions, coordinator loop |
 | `edgeai_rescue/edge_fleet.py` | Checks one to four enabled robots, unique IDs, loopback endpoints, and optional domain IDs |
-| `edgeai_rescue/edge_wire.py` | Versioned newline JSON, identity/session/sequence/map revision/goal validation, bounded messages |
+| `edgeai_rescue/edge_wire.py` | Versioned team newline JSON, identity/session/sequence/map validation and bounded socket workers |
+| `edgeai_rescue/http_telemetry.py` | Local simulation HTTP telemetry publisher and session-bound receiver |
 | `edgeai_rescue/organizer_diagnostics.py` | Local emulator for documented PING/STOP and synthetic odometry; no navigation interface |
 | `edgeai_rescue/gazebo_bridge.py` | Per-robot network bridge, start authorization, monotonic communication lease, cancellation, disarmed reconnect |
 | `edgeai_rescue/simulation_monitor.py` | Runs the existing pose monitors across local ROS contexts and shares fleet verification and progress |
@@ -78,6 +79,7 @@ The independent-domain launch reuses the same coordinator and robot bridge proto
 | `launch/rescue_part2.launch.py`, `setup.py` | Opt-in `edge` / `edge_bridge` modes; original default FSM retained |
 | `config/edge_fleet_local.yaml`, `config/edge_fleet_four.yaml` | Two- and four-robot loopback TCP profiles |
 | `config/edge_fleet_isolated.yaml` | Four-robot loopback TCP profile with separate simulation domains 88–91 |
+| `config/edge_fleet_http_sim.yaml` | Same simulated robots, domains and command ports with the team HTTP uplink enabled |
 | `config/edge_fleet_demo.yaml` | Development mission, stationarity limits and arena-specific staging; NOT a complete fleet registry |
 | `config/edge_four_demo_mission.yaml`, `config/edge_four_demo_plan.yaml` | Four-robot acceptance starts and independent S1/C1 tasks |
 | `config/edge_footprint.yaml` | Simulation footprint, not physically calibrated |
@@ -113,22 +115,11 @@ The shared-domain baseline accepts one to four robots and uses prepared trinary 
 
 ## 6. Target architecture and interfaces
 
-Keep ROS-independent `EdgeCoordinator` and the adapter boundary. Use external fleet profiles to select enabled robots and transport; distinguish configured, connected, healthy/available, armed and active. Use one profile for simulation, another for documented physical infrastructure. Example only (not executable schema):
-
-```yaml
-transport: organizer
-robots:
-  - {id: grumpy, ros_domain_id: 5, control_endpoint: '127.0.0.1:8767', enabled: true}
-  - {id: bashful, ros_domain_id: 0, control_endpoint: '127.0.0.1:8777', enabled: true}
-  - {id: dopey, ros_domain_id: 3, control_endpoint: '127.0.0.1:8787', enabled: true}
-  - {id: happy, ros_domain_id: 2, control_endpoint: '127.0.0.1:8797', enabled: true}
-```
-
-Canonical IDs/casing to be confirmed. Validate unique IDs/endpoints, valid domain assignments, footprints, frame conventions, map revision and bounded timeout settings. Use unoccupied loopback ports for local tests, not organizer ports. Production fleet count is derived from config, not hardcoded. Do not create separate implementations for each fleet size.
+Keep the ROS-independent `EdgeCoordinator` and the adapter boundary. The executable profile types are `simulation_tcp` and `simulation_http_tcp`. They select one to four enabled simulation robots on unreserved loopback ports. Section 5 records the organizer's physical assignments. A physical fleet profile requires the approved telemetry and navigation interfaces and confirmation of the wire identities and their case.
 
 Required robot observation contract: identity, session/sequence, source and receive time, global map pose x/y/yaw, map/frame revision, localization validity/covariance and freshness, measured linear/angular velocity, availability/readiness, goal ID and navigation status/result. Local `/odom` is NOT a global pose. Required command semantics: high-level map goal, acknowledgement, correlated feedback/result, cancel, stop, lease/heartbeat and explicit authorization; safe peer state exchange. These are desired semantic interfaces, NOT documented organizer wire commands.
 
-**Transport decision gate:** investigate approved way to read telemetry from existing receiver and send high-level goals to local navigation. Reuse documented PING/STOP client where authorized. If approved, extend via team-owned robot agent / endpoint or organizer-provided interface; do not replace public services. Keep legacy simulation TCP backend. Do not fabricate a physical adapter that treats missing fields as healthy. No direct DDS on Edge unless organizers explicitly change requirements. If blocked, deliver local emulator and a clear blocker rather than pretend physical compatibility.
+**Transport decision gate** Confirm the approved way to read telemetry and send high-level goals to local navigation. Use documented PING/STOP only where authorized. Keep public services and the existing simulation TCP mode. An approved teammate interface may use ROS 2 on Edge if it needs it. The standalone coordinator can stay behind its current adapter boundary.
 
 Teammate contracts: Stage 1 map metadata/image, global frame/revision, target catalog (ID, marker ID, x/y, type, participant count), retained poses with timestamps/validity. LLM structured task requirements with unique instruction/task IDs, operation, existing/virtual target, global coordinates or agreed relative representation, participant count, robot constraints, dependencies. Define versioning, errors, atomic updates, and preserve completed tasks. Structured fixtures allowed only in development; official inputs must be automatic.
 
@@ -159,6 +150,8 @@ The monitor remains a shared dependency for verification. A relay outage makes t
 Resolve authorized access to Edge ports, full command protocol, receiver data access, global pose/goal feedback source, permission for team-owned endpoint/agent, Nav2 availability, command arbitration and robot deployment method. Compare organizer and current adapters field by field. Implement only confirmed interfaces. Physical adapter must preserve stale-data checks, goal IDs, cancellation, local lease and explicit rearm. Prepare isolated Edge runtime and team package manifest, not a new ROS installation. This is a gate for real motion, not a reason to block local M6A/B.
 
 Get the approved read interface for timestamped global pose and health first. The existing `/odom` uplink describes robot-local odometry. Confirm who supplies shared-map localization and map revision. Get the authorized method for map-frame goals, goal IDs, feedback and cancellation, and confirm the single owner of motion commands and the local watchdog. Documented PING/STOP covers identity and stop. Keep follow-up work local until the organizer and user authorize physical integration.
+
+Local M6C adds the opt-in `simulation_http_tcp` profile. The Gazebo bridge POSTs team telemetry and Nav2 feedback to the standalone Edge process. Each robot retains its team newline-delimited command connection. The TCP-only reference still carries both directions, and both modes use bounded worker I/O. Only a fresh state accepted by Edge can advance the existing command lease. A local organizer fixture separately exercises `POST /odom`, `PING`, and `STOP` with synthetic schemas. See the [M6C handover and commands](docs/edge_physical_transport.md) for results, performance data, and the remaining physical interface decisions.
 
 ### M7A — Supervised physical acceptance
 

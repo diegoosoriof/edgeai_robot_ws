@@ -1,5 +1,6 @@
 """Configuration for the local Edge simulation fleet."""
 
+from dataclasses import dataclass
 import re
 
 import yaml
@@ -9,6 +10,12 @@ from .edge_wire import development_port, real
 
 MAX_ROBOTS = 4
 LOOPBACK = '127.0.0.1'
+
+
+@dataclass(frozen=True)
+class FleetProfile:
+    entries: list
+    telemetry_endpoint: tuple[str, int] | None = None
 
 
 def validate_robot_id(robot):
@@ -53,10 +60,16 @@ def resolve_fleet(config, entries):
 
 def read_profile(path):
     profile = yaml.safe_load(path.read_text())
-    if (not isinstance(profile, dict) or set(profile) != {'version', 'transport', 'robots'}
+    common = {'version', 'transport', 'robots'}
+    if (not isinstance(profile, dict) or not common <= profile.keys()
             or type(profile['version']) is not int or profile['version'] != 1
-            or profile['transport'] != 'simulation_tcp' or not isinstance(profile['robots'], list)):
-        raise ValueError('Expected a version 1 simulation_tcp profile with a robots list')
+            or profile['transport'] not in ('simulation_tcp', 'simulation_http_tcp')
+            or not isinstance(profile['robots'], list)):
+        raise ValueError('Expected a version 1 simulation_tcp or simulation_http_tcp profile with a robots list')
+    split = profile['transport'] == 'simulation_http_tcp'
+    if set(profile) != (common | {'telemetry_endpoint'} if split else common):
+        raise ValueError('Only simulation_http_tcp requires a telemetry_endpoint')
+    telemetry = profile_endpoint(profile['telemetry_endpoint']) if split else None
     entries = []
     for robot in profile['robots']:
         if (not isinstance(robot, dict) or not {'id', 'control_endpoint'} <= robot.keys()
@@ -67,9 +80,12 @@ def read_profile(path):
             raise ValueError('Fleet enabled must be Boolean')
         if 'ros_domain_id' in robot and (type(domain) is not int or not 0 <= domain <= 232):
             raise ValueError('ROS domain ID must be an integer from 0 to 232')
-        entries.append((robot['id'], profile_endpoint(robot['control_endpoint']), enabled, domain))
-    return entries
+        endpoint = profile_endpoint(robot['control_endpoint'])
+        if endpoint == telemetry:
+            raise ValueError('Telemetry endpoint must differ from every command endpoint')
+        entries.append((robot['id'], endpoint, enabled, domain))
+    return FleetProfile(entries, telemetry)
 
 
 def load_profile(path, config):
-    return resolve_fleet(config, read_profile(path))
+    return resolve_fleet(config, read_profile(path).entries)
