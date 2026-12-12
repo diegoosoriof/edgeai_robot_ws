@@ -13,7 +13,8 @@ demo requirements. They are distributed separately from the repository.
 ## Part 1: Explore, map and detect
 
 **Current:** One explorer maps and localizes with SLAM, drives to live
-frontiers and sweeps its camera. ArUco processing starts only when the run
+frontiers and sweeps its camera. After Nav2 aborts a frontier, the explorer
+tries other areas before retrying it. ArUco processing starts only when the run
 starts. It projects calibrated observations into the map at the image
 timestamp and exports one position per target. The target catalog uses
 DICT_4X4_50, IDs 1–10 and a 160 mm black square.
@@ -29,7 +30,8 @@ exploration, waits for measured standstill and freezes `map.pgm`,
 using the same ROS domain:
 
 ```bash
-./start_part1.sh enable_rviz:=false 'gz_args:=-r -s'
+./start_part1.sh enable_rviz:=false 'gz_args:=-r -s' \
+  organizer_frame:=world 'map_to_organizer:=[0.70, 0.70, 1.570796326795]'
 
 # Second terminal
 ./part1_control.sh start
@@ -45,6 +47,9 @@ With a custom `output_root:=...`, give the control shell the same path
 as `PART1_OUTPUT_ROOT`. A one-robot bench run can Save but is not a
 competition bundle. The Edge validator requires four robot records and checks
 the frame and revision; `--require-ready` also requires four localized poses.
+The example transform comes from the default Gazebo explorer start. For the
+physical run, replace it with the measured transform to the organizer's frame;
+the validator does not require the transform to be present.
 
 For the real test, start the existing drivers and follow the
 [hardware setup](README.md#real-robots). Launch the
@@ -166,7 +171,7 @@ frozen evidence.
 | Check | Evidence and limits |
 |---|---|
 | Robot-local localization | Four DDS domains with distinct synthetic LiDAR/odometry streams localized within 5 cm of fixture truth; all four cold-started from the frozen map and continued pose updates after relay loss. The real recorder's bundle passed `--require-ready`. No physical run. |
-| Part 1 exploration | A four-robot Gazebo run explored, recorded S1, and froze four localized robot poses. Save returned the same bundle twice; the standalone Edge validator passed. A separate Gazebo camera test recorded C1. |
+| Part 1 exploration | The four-robot Gazebo rehearsal froze at 51.23 simulated seconds with both fixture targets (S1 and C1) and four localized robot poses. The four files passed the Edge readiness check and included a transform to Gazebo `world`. Saving again left all four SHA-256 hashes unchanged. The physical arena transform and hardware run are still unverified. |
 | Part 2 midterm FSM | The two-robot test finished S1 and C1 in 57.312 simulated seconds, with 10.026 s and 10.015 s verified holds. |
 | Part 2 four-robot baselines | Without traffic reservations, both spaced-start runs finished both rescues: split HTTP/TCP in 14.803 simulated seconds and TCP in 27.719 s (one S1 retry). |
 | Part 2 traffic-enabled simulation | Close-start TCP finished S1, then stopped because robot 1 TF was 0.502 s old, beyond the 0.5 s cutoff. Spaced-start split did not arm the full roster. The watchdogs and motion locks were left unchanged. |
@@ -175,15 +180,15 @@ frozen evidence.
 ## Local regression
 
 Use the existing Pixi/ROS overlay. Rebuild when launch resources or entry
-points change. Tests use local TCP/HTTP fixtures. The cleanup regression
-run passed all 226 tests.
+points change. Tests use local TCP/HTTP fixtures. The Part 1 rehearsal
+regression run passed all 236 tests, including the frontier retry check.
 
 ```bash
 source ./setup_workspace.bash
 export PYTHONPATH="$PWD/src/edgeai_rescue:$PWD/src/edgeai_aruco${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python -m pytest -q -p no:cacheprovider src/edgeai_rescue/test src/edgeai_aruco/test \
-  src/edgeai_robot_description/test --tb=short
+  src/edgeai_robot_description/test src/mrtsp_exploration_ros2/test --tb=short
 ```
 
 **Next:** Rehearse Part 1 on hardware, wire its bundle into Part 2 planning,

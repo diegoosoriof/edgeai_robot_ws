@@ -14,12 +14,16 @@ from mrtsp_exploration_ros2.occupancy_grid import OccupancyGridAdapter
 from mrtsp_exploration_ros2.wfd_frontier import extract_frontiers
 
 
+FAILED_FRONTIER_RETRY_NS = 30_000_000_000
+
+
 class Part1Explorer(MRTSPExplorerNode):
     def __init__(self):
         super().__init__()
         self.run_enabled = False
         self.scan_in_progress = False
         self.final_sweep_attempted = False
+        self.failed_frontiers = {}
         self.sweep_handle = None
         self.spin_client = ActionClient(self, Spin, '/spin')
         latch = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -81,12 +85,39 @@ class Part1Explorer(MRTSPExplorerNode):
                 return
         super()._handle_exploration_complete(robot_state, optimized_map_msg)
 
+    def _compute_frontier_order(self, frontiers, map_adapter, robot_state):
+        now = self.get_clock().now().nanoseconds
+        self.failed_frontiers = {
+            goal: retry_at for goal, retry_at in self.failed_frontiers.items() if retry_at > now
+        }
+        if not self.failed_frontiers:
+            return super()._compute_frontier_order(frontiers, map_adapter, robot_state)
+
+        # A frontier can shift slightly with SLAM updates. Try other regions
+        # first, but let the failed area become eligible again as the map grows.
+        tolerance = self._frontier_match_tolerance_m()
+        available = [
+            index for index, frontier in enumerate(frontiers)
+            if all(math.dist(frontier.center_point, goal) > tolerance for goal in self.failed_frontiers)
+        ]
+        if not available:
+            return []
+        order = super()._compute_frontier_order(
+            [frontiers[index] for index in available], map_adapter, robot_state,
+        )
+        return [available[index] for index in order]
+
     def _goal_result_callback(self, future, dispatch_id, goal_kind):
         current = dispatch_id == self.current_dispatch_id
         try:
             status = future.result().status
         except Exception:
             status = None
+        if (self.run_enabled and current and goal_kind == 'frontier'
+                and status == GoalStatus.STATUS_ABORTED and self.active_target is not None):
+            target = tuple(self.active_target)
+            self.failed_frontiers[target] = self.get_clock().now().nanoseconds + FAILED_FRONTIER_RETRY_NS
+            self.get_logger().info(f'Deferring failed frontier at ({target[0]:.2f}, {target[1]:.2f})')
         super()._goal_result_callback(future, dispatch_id, goal_kind)
         if self.run_enabled and current and goal_kind == 'frontier' and status == GoalStatus.STATUS_SUCCEEDED:
             self.start_camera_sweep()
