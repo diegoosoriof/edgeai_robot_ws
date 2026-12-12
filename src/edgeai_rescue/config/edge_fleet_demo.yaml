@@ -1,0 +1,19 @@
+# Development limits for simulated odometry. Confirm physical tolerances separately.
+stationarity:
+  max_age: 0.25
+  max_linear_speed: 0.01
+  max_angular_speed: 0.02
+# Use the existing collision-checked departure before giving the S1 robot its C1 goal.
+depart_after_rescue: true
+# Move out of the spawn area while S1 is in progress, then wait on the west side
+# of the arena before approaching C1. These are navigation goals, not spawn poses.
+staging:
+  C1:
+    - [0.63, 1.55, 0.65]
+    - [0.50, 0.90, 1.20]
+tasks:
+  - id: normal
+    target: S1
+  - id: cooperative
+    target: C1
+    depends_on: [normal]

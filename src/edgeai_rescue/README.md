@@ -55,21 +55,51 @@ ros2 service call /rescue/stop std_srvs/srv/Trigger '{}'
 
 ```bash
 ./start_part2.sh mission_mode:=llm num_robots:=2 \
-  llm_api_base:=http://<gpu-node>:8000/v1 llm_model:=<served model name>
+  llm_api_base:=http://127.0.0.1:8000/v1 llm_model:=<served model name>
 source setup_workspace.bash
 ros2 topic pub --once /rescue/instruction std_msgs/msg/String \
   "{data: 'First rescue S1. After S1 is completed, use two robots to rescue C1.'}"
-ros2 topic echo /rescue/llm_status        # interpreting / done / invalid / error
+ros2 topic echo /rescue/llm_status        # interpreting / done / invalid / clarification_required / error
 ros2 topic echo /rescue/progress          # task and robot states, estimated makespan
 ```
 
 **`llm_planner`** sends the instruction, the known targets (name, marker ID, type) and the
-robot count to any OpenAI-compatible chat endpoint (vLLM, Ollama `…:11434/v1`, llama.cpp
-server, TGI). An empty `model` selects the first model listed by the server. Parameters:
+selected/configured robot identities to a loopback OpenAI-compatible chat endpoint (for
+example, a local vLLM, Ollama, llama.cpp server, or TGI). An empty `model` selects the
+first model listed by the server. External endpoints and redirects are rejected. Parameters:
 `api_base`, `model`, `api_key` (or `LLM_API_KEY`), `temperature` (0), `max_tokens`,
-`timeout`, `json_mode`, `max_attempts`. Replies may contain prose or code fences.
-Unparsable replies and dependency cycles are sent back to the LLM for correction.
-The LLM only decides *what* and *in which order*; it never selects robots.
+`timeout`, `overall_timeout`, `max_response_bytes`, `json_mode`, and `max_attempts`.
+Malformed JSON may be retried within the bounded attempt count; invalid plans are rejected
+as a whole. Clarification-required and unsupported outcomes publish no executable tasks.
+The LLM only describes *what* and *in which order*; it cannot assign robots or provide
+coordinates or movement commands. The coordinator remains responsible for allocation,
+reachability, localization, and rescue verification. Structural validation cannot guarantee
+that a model understood arbitrary English correctly.
+
+The ROS-independent terminal client accepts one initial instruction while preserving the
+existing structured YAML `--plan` mode:
+
+```bash
+PYTHONPATH=src/edgeai_rescue .pixi/envs/default/bin/python -B -m edgeai_rescue.edge_client \
+  --map-yaml src/edgeai_rescue/maps/rescue_reference.yaml \
+  --mission-config src/edgeai_rescue/config/mission.yaml \
+  --arena-share src/edgeai_robot_description \
+  --footprint-file src/edgeai_rescue/config/edge_footprint.yaml \
+  --endpoint robot2=127.0.0.1:18880 \
+  --instruction 'Rescue S1.' --api-base http://127.0.0.1:8000/v1
+```
+
+For two bridge endpoints, cooperative rescue still requires the existing measured
+stationarity settings; supply them using `--execution-options`. The LLM request is
+validated before the client opens any robot bridge connection. For a reproducible
+instruction-to-mock-rescue demonstration using a deterministic fake HTTP server and no
+ROS or inference model, run:
+
+```bash
+PYTHONPATH=src/edgeai_rescue:src/edgeai_aruco PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
+  .pixi/envs/default/bin/python -B -m pytest -q -p no:cacheprovider \
+  src/edgeai_rescue/test/test_instruction_interpreter.py::test_instruction_executes_normal_then_cooperative_rescue_with_mock_robots
+```
 
 The plan is a task graph; `depends_on` edges are prerequisites and tasks without an edge may
 run in parallel. `priority` is a soft preference used to break ties:
@@ -121,8 +151,9 @@ are velocity-locked in place. Driving through another zone does not complete it,
 because the dwell resets on leaving.
 
 Records (Rulebook 6.4, 6.9) are written to the evidence directory:
-- `llm_records.jsonl`: instruction, prompt, raw replies, model and served model,
-  latency, parsed plan.
+- `llm_records.jsonl`: instruction, prompt, bounded raw replies, selected and served model,
+  validation results, retries, latency, and accepted normalized plan.
+- `instruction_interpretations.jsonl`: standalone instruction and inference evidence.
 - `executor_events.jsonl`: every allocation, navigation goal, task transition (with
   robots and times) and activation.
 - `executor_summary_<run>.json`: the plan and the final per-task state, participants and

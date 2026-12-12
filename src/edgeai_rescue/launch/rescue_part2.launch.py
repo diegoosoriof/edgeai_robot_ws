@@ -18,6 +18,7 @@ import yaml
 
 from edgeai_rescue.launch_support import resolve_map, robot_parameters
 from edgeai_rescue.configuration import load_mission_config
+from edgeai_rescue.edge_wire import DEFAULT_PORT, development_port
 from edgeai_rescue.geometry import shift_pose
 from edgeai_rescue.robot_model import describe_robot, drive_center_x
 
@@ -28,9 +29,18 @@ def launch_part2(context, share, description_share):
 
     config_path = Path(value('config_file')).expanduser().resolve()
     mode, num_robots = value('mission_mode'), int(value('num_robots'))
-    config = load_mission_config(config_path, description_share, num_robots)
+    edge_mode = mode in ('edge', 'edge_bridge')
+    if (mode == 'edge' and num_robots != 1) or (mode == 'edge_bridge' and num_robots > 2):
+        raise ValueError('Use one robot for same-process Edge or one or two for separate-process Edge')
+    single_edge = edge_mode and num_robots == 1
+    config = load_mission_config(config_path, description_share, None if single_edge else num_robots)
     if mode == 'fsm' and set(config['robots']) != {'robot1', 'robot2'}:
         raise ValueError('The hardcoded FSM requires exactly robot1 and robot2; use mission_mode:=llm')
+    if single_edge:
+        robot = value('edge_robot')
+        if robot not in config['robots']:
+            raise ValueError(f'Edge demo robot {robot!r} has no configured arena start pose')
+        config['robots'] = {robot: config['robots'][robot]}
     temporary = tempfile.TemporaryDirectory(prefix='edgeai_part2_')
     temporary_path = Path(temporary.name)
     map_yaml = resolve_map(value('map_yaml'), value('map_image'), temporary_path/'map.yaml')
@@ -38,13 +48,16 @@ def launch_part2(context, share, description_share):
     evidence = Path(value('evidence_dir')).expanduser().resolve()/run_name
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence/'map_metadata.yaml').write_text(Path(map_yaml).read_text())
-    (evidence/'mission_config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
+    resolved_config = evidence/'mission_config.yaml'
+    resolved_config.write_text(yaml.safe_dump(config, sort_keys=False))
+    if edge_mode:
+        config_path = resolved_config
     common = {'use_sim_time': True}
     template = yaml.safe_load((share/'config/nav2.yaml').read_text())
     descriptions = {}
     for robot in config['robots']:
         descriptions[robot] = describe_robot(description_share/'urdf/edgeai_robot_real.urdf.xacro', robot)
-    footprint = descriptions['robot1'][1]
+    footprint = next(iter(descriptions.values()))[1]
     control_offset = drive_center_x(description_share/'urdf/edgeai_robot_real.urdf.xacro')
     flat_footprint = [float(coordinate) for point in footprint for coordinate in point]
     actions = [
@@ -64,7 +77,8 @@ def launch_part2(context, share, description_share):
     for robot, start in config['robots'].items():
         description, _ = descriptions[robot]
         params_path = temporary_path/f'{robot}_nav2.yaml'
-        params_path.write_text(yaml.safe_dump(robot_parameters(template, robot, start, footprint, control_offset), sort_keys=False))
+        params = robot_parameters(template, robot, start, footprint, control_offset, include_peers=not single_edge)
+        params_path.write_text(yaml.safe_dump(params, sort_keys=False))
         spawn = shift_pose([start['x'], start['y'], start['yaw']], control_offset)
         prefix = f'/{robot}'
         sensor_qos = {f'qos_overrides.{prefix}/scan.publisher.reliability': 'best_effort',
@@ -113,6 +127,22 @@ def launch_part2(context, share, description_share):
                             {'autostart_mission': value('autostart_mission').lower() == 'true',
                              'elapsed_before_part2': float(value('elapsed_before_part2')),
                              'initial_scan_angle': float(value('initial_scan_angle'))}])]
+    elif mode == 'edge':
+        mission = [Node(package='edgeai_rescue', executable='gazebo_edge', name='rescue_gazebo_edge', output='screen',
+                        parameters=settings+[
+                            {'autostart_mission': value('autostart_mission').lower() == 'true'}])]
+    elif mode == 'edge_bridge':
+        base_port = development_port(value('bridge_port'))
+        mission = [
+            Node(package='edgeai_rescue', executable='gazebo_bridge',
+                 name='rescue_gazebo_bridge' if single_edge else f'rescue_gazebo_bridge_{robot}',
+                 output='screen', parameters=settings+[{
+                     'robot_name': robot, 'bridge_host': value('bridge_host'),
+                     'bridge_port': development_port(base_port + index),
+                     'publish_fleet_progress': index == 0,
+                 }])
+            for index, robot in enumerate(config['robots'])
+        ]
     else:
         executor = {'time_budget': float(value('time_budget'))} if value('time_budget') else {}
         mission = [
@@ -120,7 +150,16 @@ def launch_part2(context, share, description_share):
                  output='screen', parameters=settings+[executor]),
             Node(package='edgeai_rescue', executable='llm_planner', name='rescue_llm_planner', output='screen',
                  condition=IfCondition(LaunchConfiguration('enable_llm')),
-                 parameters=settings+[{'api_base': value('llm_api_base'), 'model': value('llm_model')}]),
+                 parameters=settings+[{
+                     'api_base': value('llm_api_base'), 'model': value('llm_model'),
+                     'temperature': float(value('llm_temperature')),
+                     'max_tokens': int(value('llm_max_tokens')),
+                     'timeout': float(value('llm_request_timeout')),
+                     'overall_timeout': float(value('llm_overall_timeout')),
+                     'max_attempts': int(value('llm_max_attempts')),
+                     'max_response_bytes': int(value('llm_max_response_bytes')),
+                     'json_mode': value('llm_json_mode').lower() == 'true',
+                 }]),
         ]
     actions.extend([
         Node(package='edgeai_rescue', executable='verifier', name='rescue_verifier', output='screen', parameters=settings),
@@ -142,13 +181,26 @@ def generate_launch_description():
         DeclareLaunchArgument('config_file', default_value=str(share/'config/mission.yaml')),
         DeclareLaunchArgument('evidence_dir', default_value='runs/part2'),
         DeclareLaunchArgument('autostart_mission', default_value='true', choices=['true', 'false']),
-        DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'llm'],
-                              description='fsm: hardcoded S1/C1 mission; llm: LLM planner + task executor'),
+        DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'llm', 'edge', 'edge_bridge'],
+                              description='fsm, llm, same-process edge, or separate-process edge_bridge'),
         DeclareLaunchArgument('num_robots', default_value='2', choices=['1', '2', '3', '4'],
-                              description='Robots to spawn and coordinate (llm mode); fsm needs 2'),
-        DeclareLaunchArgument('llm_api_base', default_value='http://localhost:8000/v1',
+                              description='Robots to spawn. fsm needs 2, edge needs 1, edge_bridge supports up to 2'),
+        DeclareLaunchArgument('edge_robot', default_value='robot2',
+                              description='One configured arena robot for the standalone S1 demonstration'),
+        DeclareLaunchArgument('bridge_host', default_value='127.0.0.1'),
+        DeclareLaunchArgument('bridge_port', default_value=str(DEFAULT_PORT)),
+        DeclareLaunchArgument('llm_api_base', default_value='http://127.0.0.1:8000/v1',
                               description='OpenAI-compatible endpoint of the LLM on the GPU edge node'),
         DeclareLaunchArgument('llm_model', default_value='', description='Model name; empty selects the first served model'),
+        DeclareLaunchArgument('llm_temperature', default_value='0.0'),
+        DeclareLaunchArgument('llm_max_tokens', default_value='1024'),
+        DeclareLaunchArgument('llm_request_timeout', default_value='120.0',
+                              description='Maximum time per local inference request in seconds'),
+        DeclareLaunchArgument('llm_overall_timeout', default_value='180.0',
+                              description='Total local inference deadline in seconds'),
+        DeclareLaunchArgument('llm_max_attempts', default_value='3'),
+        DeclareLaunchArgument('llm_max_response_bytes', default_value='1000000'),
+        DeclareLaunchArgument('llm_json_mode', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('enable_llm', default_value='true', choices=['true', 'false'],
                               description='false: publish plans on /rescue/mission_plan yourself'),
         DeclareLaunchArgument('time_budget', default_value='', description='Executor mission time limit, seconds'),

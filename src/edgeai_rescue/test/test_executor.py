@@ -2,8 +2,10 @@
 
 import math
 
+import numpy as np
+
 from edgeai_rescue.executor import ExecutorInputs, MissionExecutor, MissionState, RobotState, TaskState
-from edgeai_rescue.geometry import Pose2D, staging_poses, target_slots
+from edgeai_rescue.geometry import OccupancyGrid, Pose2D, staging_poses, target_slots
 from edgeai_rescue.mission_plan import validate_plan
 from edgeai_rescue.scheduler import TravelModel
 from edgeai_rescue.verification import LocalizedPose, RescueVerifier
@@ -96,6 +98,17 @@ def geometry():
             for name, target in TARGETS.items()}
 
 
+def wall_grid():
+    data = np.zeros((20, 20), dtype=np.int16)
+    data[:, 10] = 100
+    return OccupancyGrid(data, .05)
+
+
+def custom_geometry(**targets):
+    return {name: {'slots': slots, 'staging': staging, 'radius': .5, 'hold': 10.}
+            for name, (slots, staging) in targets.items()}
+
+
 def run(tasks, robots, settings=None, world=None, limit=600.):
     plan = validate_plan({'tasks': tasks}, CATALOG, len(robots))
     world = world or World(robots)
@@ -163,10 +176,13 @@ def test_independent_targets_are_rescued_simultaneously_with_four_robots():
 
 
 def test_navigation_failure_reallocates_and_completes():
-    world = World(['robot1', 'robot2'], fail_first=['robot1', 'robot2'])
-    executor, world = run([{'id': 'a', 'target': 'T2'}], ['robot1', 'robot2'], world=world)
+    world = World(['robot1', 'robot2'], fail_first=['robot2'])
+    executor, world = run([{'id': 'a', 'target': 'T2'}], ['robot1', 'robot2'],
+                          {'max_robot_failures': 1}, world=world)
     assert executor.state == MissionState.COMPLETED
-    assert executor.tasks['a'].attempts in (1, 2)
+    assert executor.tasks['a'].attempts == 1
+    assert executor.tasks['a'].participants == ['robot1']
+    assert executor.robots['robot2'].state == RobotState.DISABLED
     assert executor.replans >= 2
 
 
@@ -185,7 +201,8 @@ def test_repeated_failures_fail_the_task_and_block_dependants():
     assert executor.tasks['b'].state == TaskState.INFEASIBLE
     assert executor.tasks['b'].dispatched_at is not None  # Its robot had been staging; now released.
     assert all(robot.task is None for robot in executor.robots.values())
-    assert executor.state == MissionState.COMPLETED and 'not completed' in executor.reason
+    assert executor.tasks['a'].attempts == 2
+    assert executor.state == MissionState.FAILED and 'incomplete tasks' in executor.reason
 
 
 def test_single_robot_runs_normal_targets_in_order():
@@ -201,3 +218,130 @@ def test_time_budget_stops_the_mission_safely():
     executor, _ = run(RULEBOOK, ['robot1', 'robot2'], {'time_budget': 20.})
     assert executor.state == MissionState.FAILED and 'budget' in executor.reason
     assert not executor.moving_robots
+
+
+def test_proven_disconnection_marks_normal_rescue_infeasible_without_navigation():
+    plan = validate_plan({'tasks': [{'id': 'rescue', 'target': 'T2'}]}, CATALOG, 1)
+    target_geometry = custom_geometry(T2=([[.75, .25, 0.]], [[.75, .5, 0.]]))
+    executor = MissionExecutor(plan, target_geometry, ['r1'], TravelModel(wall_grid()),
+                               {'departure_distance': 0.}, {'r1': (.25, .25, 0.)})
+    effects = executor.step(1., ExecutorInputs(ready=True, localized={'r1': True},
+                                               poses={'r1': (.25, .25, 0.)}))
+    assert executor.tasks['rescue'].state == TaskState.INFEASIBLE
+    assert executor.state == MissionState.FAILED
+    assert not any(effect[0] == 'navigate' for effect in effects)
+
+
+def test_cooperative_rescue_is_infeasible_with_only_one_reachable_robot():
+    plan = validate_plan({'tasks': [{'id': 'pair', 'target': 'TC1'}]}, CATALOG, 2)
+    target_geometry = custom_geometry(
+        TC1=([[.75, .2, 0.], [.85, .3, 0.]], [[.75, .6, 0.], [.85, .6, 0.]])
+    )
+    starts = {'left': (.25, .25, 0.), 'right': (.75, .25, 0.)}
+    executor = MissionExecutor(plan, target_geometry, list(starts), TravelModel(wall_grid()),
+                               {'departure_distance': 0.}, starts)
+    effects = executor.step(1., ExecutorInputs(ready=True, localized=dict.fromkeys(starts, True),
+                                               poses=starts))
+    assert executor.tasks['pair'].state == TaskState.INFEASIBLE
+    assert not any(effect[0] == 'navigate' for effect in effects)
+
+
+def test_infeasible_task_and_prerequisites_do_not_block_independent_rescue():
+    plan = validate_plan({'tasks': [
+        {'id': 'blocked', 'target': 'T2'},
+        {'id': 'dependent', 'target': 'T3', 'depends_on': ['blocked']},
+        {'id': 'independent', 'target': 'T1'},
+    ]}, CATALOG, 2)
+    target_geometry = custom_geometry(
+        T1=([[.2, .2, 0.]], [[.2, .4, 0.]]),
+        T2=([[.75, .2, 0.]], [[.75, .4, 0.]]),
+        T3=([[.2, .8, 0.]], [[.2, .6, 0.]])
+    )
+    starts = {'r1': (.2, .2, 0.), 'r2': (.25, .8, 0.)}
+    executor = MissionExecutor(plan, target_geometry, list(starts), TravelModel(wall_grid()),
+                               {'departure_distance': 0.}, starts)
+    effects = executor.step(1., ExecutorInputs(ready=True, localized=dict.fromkeys(starts, True),
+                                               poses=starts))
+    assert executor.tasks['blocked'].state == TaskState.INFEASIBLE
+    assert executor.tasks['dependent'].state == TaskState.INFEASIBLE
+    assert executor.tasks['independent'].state == TaskState.ACTIVE
+    assert any(effect[0] == 'navigate' and effect[3] == 'independent:slot0' for effect in effects)
+    assert executor.state == MissionState.EXECUTING
+
+
+def test_invalid_fixed_assignment_does_not_stop_independent_task():
+    plan = validate_plan({'tasks': [
+        {'id': 'invalid', 'target': 'T1'},
+        {'id': 'valid', 'target': 'T2'},
+    ]}, CATALOG, 1)
+    executor = MissionExecutor(plan, geometry(), ['r1'], TravelModel(),
+                               {'departure_distance': 0.}, {'r1': STARTS['robot1']})
+    executor.tasks['invalid'].state = TaskState.DISPATCHED
+    executor.tasks['invalid'].robots = {'retired-robot': 0}
+    effects = executor.step(1., ExecutorInputs(ready=True, localized={'r1': True},
+                                               poses={'r1': STARTS['robot1']}))
+    assert executor.tasks['invalid'].state == TaskState.INFEASIBLE
+    assert executor.tasks['valid'].state == TaskState.ACTIVE
+    assert any(effect[0] == 'navigate' and effect[3] == 'valid:slot0' for effect in effects)
+    assert executor.state == MissionState.EXECUTING
+
+
+def test_disconnected_staging_route_defers_task_until_prerequisite_finishes():
+    plan = validate_plan({'tasks': [
+        {'id': 'first', 'target': 'T1'},
+        {'id': 'second', 'target': 'T2', 'depends_on': ['first']},
+    ]}, CATALOG, 2)
+    target_geometry = custom_geometry(
+        T1=([[.2, .3, 0.]], [[.2, .6, 0.]]),
+        T2=([[.2, .8, 0.]], [[.8, .8, 0.]])
+    )
+    starts = {'r1': (.2, .2, 0.), 'r2': (.8, .2, 0.)}
+    executor = MissionExecutor(plan, target_geometry, list(starts), TravelModel(wall_grid()),
+                               {'departure_distance': 0.}, starts)
+    first_effects = executor.step(1., ExecutorInputs(ready=True, localized=dict.fromkeys(starts, True),
+                                                     poses=starts))
+    navigation, = [effect for effect in first_effects if effect[0] == 'navigate']
+    assert navigation[3] == 'first:slot0'
+    assert executor.tasks['second'].state == TaskState.PENDING
+
+    robot = navigation[1]
+    poses = {**starts, robot: (.2, .3, 0.)}
+    second_effects = executor.step(2., ExecutorInputs(
+        ready=True, localized=dict.fromkeys(starts, True), poses=poses,
+        navigation={robot: 'SUCCEEDED'}, verification={'T1': {'completed': True}}))
+    assert executor.tasks['first'].state == TaskState.COMPLETED
+    assert executor.tasks['second'].state == TaskState.ACTIVE
+    assert any(effect[0] == 'navigate' and effect[3] == 'second:slot0' for effect in second_effects)
+
+
+def test_operator_stop_interrupts_open_tasks_and_preserves_completed_records():
+    plan = validate_plan({'tasks': [
+        {'id': 'completed', 'target': 'T1'},
+        {'id': 'open', 'target': 'T2'},
+    ]}, CATALOG, 1)
+    executor = MissionExecutor(plan, geometry(), ['r1'], TravelModel())
+    completed = executor.tasks['completed']
+    completed.state, completed.completed_at, completed.finished_at = TaskState.COMPLETED, 5., 5.
+    completed.participants = ['r1']
+    executor.tasks['open'].state = TaskState.ACTIVE
+    executor.state, executor.start_time = MissionState.EXECUTING, 1.
+
+    executor.stop(6., 'operator stop')
+
+    assert executor.state == MissionState.STOPPED
+    assert completed.state == TaskState.COMPLETED and completed.completed_at == 5.
+    assert executor.tasks['open'].state == TaskState.INTERRUPTED
+
+
+def test_stationary_hold_wait_is_bounded():
+    class NeverVerified(World):
+        def inputs(self, now):
+            result = super().inputs(now)
+            result.verification['T2']['completed'] = False
+            return result
+
+    executor, _ = run([{'id': 'a', 'target': 'T2'}], ['robot1'], {'hold_grace': .2},
+                      world=NeverVerified(['robot1']))
+    assert executor.state == MissionState.FAILED
+    assert executor.tasks['a'].state == TaskState.FAILED
+    assert 'continuous hold' in executor.tasks['a'].reason

@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+
 from edgeai_rescue.configuration import load_mission_config
 from edgeai_rescue.geometry import Pose2D
-from edgeai_rescue.verification import ContinuousHold, LocalizedPose, RescueVerifier
+from edgeai_rescue.verification import ContinuousHold, LocalizedPose, MeasuredVelocity, RescueVerifier
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -109,3 +111,52 @@ def test_executor_activation_verifies_several_targets_with_assigned_robots():
     for tick in range(23, 44):
         result = sample(verifier, tick/2, {'robot1': (3.8, 1.4), 'robot2': (4.5, 1.4)})
     assert result['targets']['C1']['completed'] and result['targets']['S1']['completed']
+
+
+@pytest.mark.parametrize(('target', 'points', 'subject'), [
+    ('S1', {'robot2': (1.4, 4.1)}, 'robot2'),
+    ('C1', {'robot1': (3.8, 1.4), 'robot2': (4.5, 1.4)}, 'robot1'),
+    ('C1', {'robot1': (3.8, 1.4), 'robot2': (4.5, 1.4)}, 'robot2'),
+])
+@pytest.mark.parametrize('invalid', ['outside', 'linear', 'angular', 'stale', 'missing'])
+def test_measured_hold_requires_a_new_full_window_after_either_robot_becomes_ineligible(
+        target, points, subject, invalid):
+    settings = {'max_age': .25, 'max_linear_speed': .01, 'max_angular_speed': .02}
+    verifier = RescueVerifier(CONFIG, settings)
+    verifier.set_active({target: list(points)})
+
+    def measured(now, fault=None):
+        poses = {robot: observation(*point, now) for robot, point in points.items()}
+        speeds = {robot: MeasuredVelocity(now, 0., 0.) for robot in points}
+        if fault == 'outside':
+            poses[subject] = observation(0., 0., now)
+        elif fault == 'linear':
+            speeds[subject] = MeasuredVelocity(now, .011, 0.)
+        elif fault == 'angular':
+            speeds[subject] = MeasuredVelocity(now, 0., .021)
+        elif fault == 'stale':
+            speeds[subject] = MeasuredVelocity(now - .26, 0., 0.)
+        elif fault == 'missing':
+            del speeds[subject]
+        return verifier.sample(now, poses, speeds)['targets'][target]
+
+    for tick in range(40, 80):
+        assert not measured(tick / 4)['completed']
+    assert measured(19.75)['held_seconds'] == 9.75
+    result = measured(20., invalid)
+    assert not result['eligible'] and result['hold_started'] is None and result['held_seconds'] == 0.
+    for tick in range(81, 121):
+        assert not measured(tick / 4)['completed']
+    result = measured(30.25)
+    assert result['completed'] and result['hold_started'] == 20.25 and result['held_seconds'] == 10.
+
+
+def test_fresh_speed_after_an_unobserved_interval_restarts_the_measured_hold():
+    verifier = RescueVerifier(CONFIG, {'max_age': .25, 'max_linear_speed': .01, 'max_angular_speed': .02})
+    verifier.activate('S1')
+    for now in (10., 10.1, 10.2, 10.55):
+        result = verifier.sample(now, {'robot2': observation(1.4, 4.1, now)},
+                                 {'robot2': MeasuredVelocity(now, 0., 0.)})
+    assert result['targets']['S1']['eligible']
+    assert result['targets']['S1']['hold_started'] == 10.55
+    assert result['targets']['S1']['held_seconds'] == 0.

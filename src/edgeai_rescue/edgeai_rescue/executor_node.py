@@ -18,15 +18,15 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 
-from .executor import DEFAULTS, ExecutorInputs, MissionExecutor, MissionState
-from .geometry import OccupancyGrid, staging_poses, target_slots
+from .executor import (
+    DEFAULTS, MODEL_DEFAULTS, ExecutorInputs, MissionExecutor, MissionState, prepare_mission_model,
+)
+from .geometry import OccupancyGrid
 from .navigation import Navigation
 from .ros_support import JsonEvidence, LATCHED, load_config, pose_message, steady_timer, yaw
-from .scheduler import TravelModel
 
 
 PLAN_QOS = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
-MODEL_DEFAULTS = {'staging_margin': .3, 'nominal_speed': .25, 'leg_overhead': 4.}
 
 
 class ExecutorNode(Node):
@@ -76,18 +76,10 @@ class ExecutorNode(Node):
         except ValueError as error:
             self.get_logger().error(str(error))
             return
-        geometry = {}
-        for name, target in self.config['targets'].items():
-            try:
-                staging = staging_poses(target, grid, self.footprint, self.settings['staging_margin'])
-            except ValueError as error:
-                self.get_logger().warning(f'{error}; using the unchecked direct staging pose')
-                staging = staging_poses(target, margin=self.settings['staging_margin'])
-            geometry[name] = {'slots': target_slots(target), 'staging': staging,
-                              'radius': float(target['radius']), 'hold': float(target['hold_seconds'])}
-        travel = TravelModel(grid, self.settings['nominal_speed'], self.settings['leg_overhead'])
-        # Distance fields of every slot and staging pose, before any plan arrives.
-        travel.prepare([pose for item in geometry.values() for pose in item['slots']+item['staging']])
+        geometry, travel = prepare_mission_model(
+            self.config['targets'], grid, self.footprint, self.settings,
+            on_staging_error=lambda error: self.get_logger().warning(
+                f'{error}; using the unchecked direct staging pose'))
         self.map_grid, self.geometry, self.travel = grid, geometry, travel
         self.evidence.write({'event': 'geometry', 'targets': geometry})
         goals = PoseArray()

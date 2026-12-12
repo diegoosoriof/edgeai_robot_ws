@@ -5,7 +5,8 @@ Task life cycle::
     PENDING --first robot leaves--> DISPATCHED --prerequisites done--> ACTIVE --verifier--> COMPLETED
        ^                                 |                                 |
        +------ navigation failure -------+---------------------------------+   (retry, maybe other robot)
-    FAILED (attempts exhausted)   INFEASIBLE (failed prerequisite / too few robots)
+    FAILED (attempts or hold wait exhausted)   INFEASIBLE (no reachable assignment / failed prerequisite)
+    INTERRUPTED (mission stopped before task completion)
 
 Robot life cycle::
 
@@ -21,8 +22,10 @@ whenever a task completes or fails; tasks already dispatched keep their robots.
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import math
 
-from .scheduler import RobotSpec, TaskSpec, plan_schedule
+from .geometry import staging_poses, target_slots, validate_goals
+from .scheduler import RobotSpec, TaskSpec, TravelModel, plan_schedule, slot_assignments
 
 
 class MissionState(Enum):
@@ -40,6 +43,7 @@ class TaskState(Enum):
     COMPLETED = auto()
     FAILED = auto()
     INFEASIBLE = auto()
+    INTERRUPTED = auto()
 
 
 class RobotState(Enum):
@@ -59,8 +63,37 @@ NAV_FAILURES = ('FAILED', 'CANCELED', 'REJECTED')
 
 DEFAULTS = {
     'time_budget': 0., 'ready_timeout': 90., 'navigation_timeout': 150., 'position_timeout': 6.,
+    'hold_grace': 20., 'departure_timeout': 20.,
     'departure_distance': .4, 'max_task_attempts': 3, 'max_robot_failures': 3, 'planning_time': 1.,
 }
+MODEL_DEFAULTS = {'staging_margin': .3, 'nominal_speed': .25, 'leg_overhead': 4.}
+
+
+def prepare_mission_model(targets, grid, footprint, settings, *, on_staging_error=None):
+    """Build executor geometry and precompute travel estimates for its poses.
+
+    A wrapper can opt into the direct staging fallback by supplying a warning
+    callback. Otherwise a staging error prevents the mission model from loading.
+    """
+    margin = settings['staging_margin']
+    geometry = {}
+    for name, target in targets.items():
+        slots = target_slots(target)
+        if grid is not None and footprint is not None:
+            goals = dict(enumerate(slots))
+            validate_goals({**target, 'robots': list(goals), 'goals': goals}, grid, footprint)
+        try:
+            staging = staging_poses(target, grid, footprint, margin)
+        except ValueError as error:
+            if on_staging_error is None:
+                raise
+            on_staging_error(error)
+            staging = staging_poses(target, margin=margin)
+        geometry[name] = {'slots': slots, 'staging': staging,
+                          'radius': float(target['radius']), 'hold': float(target['hold_seconds'])}
+    travel = TravelModel(grid, settings['nominal_speed'], settings['leg_overhead'])
+    travel.prepare([pose for item in geometry.values() for pose in item['slots'] + item['staging']])
+    return geometry, travel
 
 
 @dataclass
@@ -87,6 +120,7 @@ class TaskRecord:
     dispatched_at: float = None
     activated_at: float = None
     completed_at: float = None
+    finished_at: float = None
     participants: list = field(default_factory=list)  # robots that completed it
 
 
@@ -110,6 +144,13 @@ class MissionExecutor:
         ``robots``: robot names. ``travel``: scheduler.TravelModel.
         """
         self.settings = {**DEFAULTS, **(settings or {})}
+        for key in ('ready_timeout', 'navigation_timeout', 'position_timeout', 'hold_grace', 'departure_timeout'):
+            value = self.settings[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0.:
+                raise ValueError(f'{key} must be finite and positive')
+        for key in ('max_task_attempts', 'max_robot_failures'):
+            if type(self.settings[key]) is not int or self.settings[key] < 1:
+                raise ValueError(f'{key} must be a positive integer')
         self.geometry, self.travel = geometry, travel
         self.start_poses = dict(start_poses or {})
         self.robots = {name: RobotRecord(name) for name in robots}
@@ -153,7 +194,7 @@ class MissionExecutor:
                                 'participants': task.participants, 'depends_on': task.depends_on,
                                 'attempts': task.attempts, 'reason': task.reason,
                                 'dispatched_at': task.dispatched_at, 'activated_at': task.activated_at,
-                                'completed_at': task.completed_at}
+                                'completed_at': task.completed_at, 'finished_at': task.finished_at}
                       for task in self.tasks.values()},
             'robots': {robot.name: {'state': robot.state.name, 'task': robot.task, 'queue': robot.queue,
                                     'failures': robot.failures} for robot in self.robots.values()},
@@ -172,6 +213,8 @@ class MissionExecutor:
 
     def set_task(self, task, state, now, reason=''):
         task.state, task.reason = state, reason
+        if state not in OPEN:
+            task.finished_at = now
         self.emit('task', task.id, state.name, {'target': task.target, 'type': task.kind,
                                                'robots': sorted(task.robots), 'reason': reason, 'time': now})
 
@@ -184,11 +227,16 @@ class MissionExecutor:
 
     def stop(self, now, reason, state=MissionState.STOPPED):
         if self.terminal:
-            return self.effects
+            return []
         self.end_time = now
+        for task in self.tasks.values():
+            if task.state in OPEN:
+                self.set_task(task, TaskState.INTERRUPTED, now, reason)
         for robot in self.robots.values():
             if robot.state != RobotState.DISABLED:
-                robot.state, robot.task = RobotState.IDLE, None
+                robot.state = RobotState.IDLE
+            robot.task = robot.slot = None
+            robot.queue.clear()
         self.transition(state, now, reason)
         self.emit('cancel_all')
         self.update_activation()
@@ -237,7 +285,10 @@ class MissionExecutor:
         for robot in self.robots.values():
             status = self.inputs.navigation.get(robot.name)
             if robot.state == RobotState.DEPARTING:
-                if status == 'SUCCEEDED' or status in NAV_FAILURES or now-robot.since > 20.:
+                if status == 'SUCCEEDED' or status in NAV_FAILURES:
+                    robot.state, robot.since = RobotState.IDLE, now
+                elif now-robot.since >= self.settings['departure_timeout']:
+                    self.emit('cancel', robot.name)
                     robot.state, robot.since = RobotState.IDLE, now
             elif robot.state in (RobotState.TO_STAGING, RobotState.TO_SLOT):
                 if status == 'SUCCEEDED':
@@ -245,8 +296,9 @@ class MissionExecutor:
                     robot.state = RobotState.STAGED if robot.state == RobotState.TO_STAGING else RobotState.IN_SLOT
                     robot.since = now
                     self.emit('arrived', robot.name, robot.state.name, robot.task)
-                elif status in NAV_FAILURES or now-robot.since > timeout:
-                    self.robot_failed(robot, now, f'{robot.name} navigation {status or "timed out"} '
+                elif status in NAV_FAILURES or now-robot.since >= timeout:
+                    outcome = status if status in NAV_FAILURES else 'timed out'
+                    self.robot_failed(robot, now, f'{robot.name} navigation {outcome} '
                                                   f'toward {self.tasks[robot.task].target}')
 
     def start_released_tasks(self, now):
@@ -270,7 +322,15 @@ class MissionExecutor:
             if check.get('completed'):
                 self.complete(task, now)
                 continue
-            radius = self.geometry[task.target]['radius']
+            geometry = self.geometry[task.target]
+            participants = [self.robots[name] for name in task.robots]
+            if all(robot.task == task.id and robot.state == RobotState.IN_SLOT for robot in participants):
+                last_arrival = max(robot.since for robot in participants)
+                if now-last_arrival >= geometry['hold']+self.settings['hold_grace']:
+                    self.fail_task(task, now, 'timed out waiting for a verified continuous hold')
+                    self.replan(now, f'{task.id} hold timed out')
+                    continue
+            radius = geometry['radius']
             for name in task.robots:
                 robot = self.robots[name]
                 if robot.task != task.id or robot.state != RobotState.IN_SLOT:
@@ -292,6 +352,23 @@ class MissionExecutor:
 
     def dispatch(self, now):
         planned = self.schedule.by_task() if self.schedule else {}
+        blocked_staging = set()
+        for task_id, assignment in planned.items():
+            task = self.tasks[task_id]
+            if task.state != TaskState.PENDING or self.done(task):
+                continue
+            geometry = self.geometry[task.target]
+            for name, slot in assignment.robots.items():
+                stage = geometry['staging'][slot]
+                if (self.travel.disconnected(self.pose(name), stage)
+                        or self.travel.disconnected(stage, geometry['slots'][slot])):
+                    blocked_staging.add(task_id)
+                    break
+        if blocked_staging:
+            for robot in self.robots.values():
+                if robot.state == RobotState.IDLE and robot.task is None:
+                    robot.queue = [task_id for task_id in robot.queue if task_id not in blocked_staging]
+
         for robot in sorted(self.robots.values(), key=lambda value: value.name):
             if robot.state != RobotState.IDLE or robot.task is not None:
                 continue
@@ -300,19 +377,22 @@ class MissionExecutor:
             if not robot.queue:
                 continue
             task = self.tasks[robot.queue[0]]
+            assignment = planned.get(task.id)
+            if task.id in blocked_staging:
+                continue
+            slots = task.robots if task.state in COMMITTED else assignment.robots if assignment else {}
+            if robot.name not in slots:
+                robot.queue.pop(0)
+                continue
+            slot = slots[robot.name]
+            geometry = self.geometry[task.target]
             if task.state == TaskState.PENDING:
-                if task.id not in planned or robot.name not in planned[task.id].robots:
-                    continue
-                task.robots = dict(planned[task.id].robots)
+                task.robots = dict(slots)
                 task.dispatched_at = now
                 self.set_task(task, TaskState.DISPATCHED, now,
                               'prerequisites pending: staging' if not self.done(task) else 'heading to rescue zone')
-            if robot.name not in task.robots:
-                robot.queue.pop(0)
-                continue
             robot.queue.pop(0)
-            robot.task, robot.slot = task.id, task.robots[robot.name]
-            geometry = self.geometry[task.target]
+            robot.task, robot.slot = task.id, slot
             if task.state == TaskState.ACTIVE or self.done(task):
                 self.navigate(robot, geometry['slots'][robot.slot], f'{task.id}:slot{robot.slot}',
                               RobotState.TO_SLOT, now)
@@ -324,7 +404,9 @@ class MissionExecutor:
     # ------------------------------------------------------------------ outcomes
     def release(self, task, now, depart):
         for name in task.robots:
-            robot = self.robots[name]
+            robot = self.robots.get(name)
+            if robot is None:
+                continue
             if robot.task != task.id:
                 continue
             robot.task = robot.slot = None
@@ -386,32 +468,39 @@ class MissionExecutor:
 
     def finish(self, now):
         failed = [task.id for task in self.tasks.values() if task.state != TaskState.COMPLETED]
-        self.end_time = now
-        self.transition(MissionState.COMPLETED, now,
-                        'all tasks completed' if not failed else f'finished; not completed: {", ".join(failed)}')
-        self.emit('cancel_all')
-        self.update_activation()
+        if failed:
+            self.stop(now, f'finished with incomplete tasks: {", ".join(failed)}', MissionState.FAILED)
+        else:
+            self.stop(now, 'all tasks completed', MissionState.COMPLETED)
 
     # ------------------------------------------------------------------ allocation
     def replan(self, now, reason):
         usable = [name for name, robot in self.robots.items() if robot.state != RobotState.DISABLED]
-        for task in self.tasks.values():
-            if task.state in OPEN and (task.kind == 'cooperative' and len(usable) < 2 or not usable):
-                self.release(task, now, depart=False)
-                self.set_task(task, TaskState.INFEASIBLE, now, f'only {len(usable)} usable robot(s)')
-        self.propagate(now)
-        open_tasks = {task.id: task for task in self.tasks.values() if task.state in OPEN}
-        if not open_tasks:
-            return
+        poses = {name: self.pose(name) for name in usable}
         specs = {}
-        for task in open_tasks.values():
+        for task in self.tasks.values():
+            if task.state not in OPEN:
+                continue
             geometry = self.geometry[task.target]
             hold = geometry['hold']
             if task.state == TaskState.ACTIVE:
                 held = self.inputs.verification.get(task.target, {}).get('held_seconds') or 0.
                 hold = max(0., hold-held)
-            specs[task.id] = TaskSpec(task.id, task.target, task.kind, geometry['slots'], geometry['staging'],
-                                      hold, list(task.depends_on), task.priority)
+            spec = TaskSpec(task.id, task.target, task.kind, geometry['slots'], geometry['staging'],
+                            hold, list(task.depends_on), task.priority)
+            fixed_assignment = task.robots if task.state in COMMITTED else None
+            if next(slot_assignments(spec, poses, self.travel, fixed_assignment), None) is None:
+                detail = (f'only {len(usable)} usable robot(s)' if len(usable) < spec.robots_needed
+                          else 'no valid reachable robot/slot assignment remains')
+                self.release(task, now, depart=False)
+                self.set_task(task, TaskState.INFEASIBLE, now, detail)
+                continue
+            specs[task.id] = spec
+        self.propagate(now)
+        open_tasks = {task.id: task for task in self.tasks.values() if task.state in OPEN}
+        if not open_tasks:
+            return
+        specs = {task_id: specs[task_id] for task_id in open_tasks}
         robots = []
         for name in usable:
             record = self.robots[name]

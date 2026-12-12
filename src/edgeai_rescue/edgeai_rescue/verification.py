@@ -30,6 +30,18 @@ class LocalizedPose:
                 and -1e-10 <= self.yaw_variance <= settings['max_yaw_variance'])
 
 
+@dataclass(frozen=True)
+class MeasuredVelocity:
+    stamp: float
+    linear_speed: float
+    angular_speed: float
+
+    def stationary(self, now, settings):
+        return (self.stamp > 0. and 0. <= now - self.stamp <= settings['max_age']
+                and 0. <= self.linear_speed <= settings['max_linear_speed']
+                and 0. <= self.angular_speed <= settings['max_angular_speed'])
+
+
 class ContinuousHold:
     def __init__(self, duration, max_gap=.5):
         if duration <= 0 or max_gap <= 0:
@@ -57,9 +69,17 @@ class ContinuousHold:
 
 
 class RescueVerifier:
-    def __init__(self, config):
+    def __init__(self, config, stationarity=None):
         self.config = config
-        self.holds = {name: ContinuousHold(target['hold_seconds'], config['localization']['max_observation_gap'])
+        self.stationarity = stationarity
+        max_gap = config['localization']['max_observation_gap']
+        if stationarity is not None:
+            for key in ('max_age', 'max_linear_speed', 'max_angular_speed'):
+                value = stationarity.get(key)
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0.:
+                    raise ValueError(f'Stationarity requires a positive finite {key}')
+            max_gap = min(max_gap, stationarity['max_age'])
+        self.holds = {name: ContinuousHold(target['hold_seconds'], max_gap)
                       for name, target in config['targets'].items()}
         self.active_set = {}
         self.last_time = None
@@ -85,7 +105,8 @@ class RescueVerifier:
         if unknown:
             raise ValueError(f'Unknown target(s) {sorted(unknown)}')
         for target in active:
-            if target not in self.active_set and not self.holds[target].completed:
+            if (not self.holds[target].completed and
+                    set(active[target]) != set(self.active_set.get(target, []))):
                 self.holds[target].reset()
         self.active_set = {target: list(robots) for target, robots in active.items()}
 
@@ -95,7 +116,7 @@ class RescueVerifier:
         self.active_set = {}
         self.epoch += 1
 
-    def sample(self, now, poses):
+    def sample(self, now, poses, velocities=None):
         if self.last_time is not None and now < self.last_time:
             self.reset()
         self.last_time = now
@@ -104,6 +125,10 @@ class RescueVerifier:
         result = {'time': now, 'epoch': self.epoch, 'active_target': self.active,
                   'active_targets': {name: list(robots) for name, robots in self.active_set.items()},
                   'localized': valid, 'targets': {}}
+        if self.stationarity is not None:
+            velocities = velocities or {}
+            result['stationary'] = {robot: robot in velocities and velocities[robot].stationary(now, self.stationarity)
+                                    for robot in self.config['robots']}
         for name, target in self.config['targets'].items():
             # Active targets use the robots assigned by the mission, others the configured ones.
             robots = self.active_set.get(name) or target.get('robots') or []
@@ -116,7 +141,8 @@ class RescueVerifier:
             # Cooperative rescues need two different robots inside simultaneously.
             eligible = len(set(robots)) >= needed and all(
                 valid.get(robot, False) and distances[robot] is not None
-                and distances[robot] <= target['radius'] for robot in robots)
+                and distances[robot] <= target['radius']
+                and (self.stationarity is None or result['stationary'].get(robot, False)) for robot in robots)
             hold = self.holds[name]
             if name in self.active_set and not hold.completed:
                 hold.update(now, eligible)

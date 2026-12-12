@@ -12,13 +12,24 @@ search is exhaustive for typical missions (fewer than ~8 tasks) and anytime
 otherwise: it returns the best schedule found within the time budget.
 """
 
+from collections import deque
 from dataclasses import dataclass, field
+from enum import Enum, auto
 import heapq
-from itertools import permutations
+from itertools import combinations, permutations
 import math
 import time
 
 import numpy as np
+
+
+class Reachability(Enum):
+    REACHABLE = auto()      # The approximate planner found a route.
+    UNKNOWN = auto()
+    DISCONNECTED = auto()  # Even the optimistic uninflated map has no route.
+
+
+NEIGHBORS = tuple((dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc)
 
 
 class TravelModel:
@@ -26,8 +37,9 @@ class TravelModel:
 
     Distance fields are computed once per goal (rescue slot or staging pose)
     by 8-connected Dijkstra on a coarse grid and cached. Robots look up their
-    own cell, so a new robot pose costs nothing. Without a map, or when no path
-    exists, the Euclidean distance times ``detour`` is used.
+    own cell, so a new robot pose costs little. The uninflated grid proves
+    disconnection only through known obstacles. Uncertain routes retain a
+    finite estimate so the navigation planner can assess them.
     """
 
     def __init__(self, grid=None, speed=.25, overhead=4., inflation=.15, resolution=.05, detour=1.4):
@@ -37,6 +49,8 @@ class TravelModel:
         self.grid, self.fields = grid, {}
         if grid is None:
             return
+        self.known_free = (grid.data != grid.unknown) & (grid.data < grid.blocked_at)
+        self.components = self._components(self.known_free | (grid.data == grid.unknown))
         self.factor = max(1, round(resolution/grid.resolution))
         blocked = (grid.data == grid.unknown) | (grid.data >= grid.blocked_at)
         height, width = blocked.shape
@@ -58,6 +72,41 @@ class TravelModel:
                     coarse[max(-dy, 0):rows+min(-dy, 0), max(-dx, 0):columns+min(-dx, 0)]
                 inflated |= shifted
         self.blocked = inflated
+
+    @staticmethod
+    def _components(passable):
+        """Label components while allowing unknown cells and diagonal passage."""
+        height, width = passable.shape
+        labels = np.zeros(passable.shape, dtype=np.int32)
+        component = 0
+        for row, col in zip(*passable.nonzero()):
+            if labels[row, col]:
+                continue
+            component += 1
+            labels[row, col] = component
+            queue = deque([(int(row), int(col))])
+            while queue:
+                r, c = queue.popleft()
+                for dr, dc in NEIGHBORS:
+                    nr, nc = r + dr, c + dc
+                    if (0 <= nr < height and 0 <= nc < width
+                            and passable[nr, nc] and not labels[nr, nc]):
+                        labels[nr, nc] = component
+                        queue.append((nr, nc))
+        return labels
+
+    def _component_at(self, point):
+        column, row = np.floor(self.grid.grid_points([point[:2]])[0]).astype(int)
+        height, width = self.known_free.shape
+        if 0 <= row < height and 0 <= column < width and self.known_free[row, column]:
+            return self.components[row, column]
+        return 0
+
+    def disconnected(self, start, goal):
+        if self.grid is None:
+            return False
+        first, second = self._component_at(start), self._component_at(goal)
+        return bool(first and second and first != second)
 
     def _cell(self, point):
         column, row = np.floor(self.grid.grid_points([point[:2]])[0]/self.factor).astype(int)
@@ -91,7 +140,7 @@ class TravelModel:
                 distances[source] = 0.
                 queue = [(0., source)]
                 rows, columns = self.blocked.shape
-                steps = [(dr, dc, math.hypot(dr, dc)) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+                steps = [(dr, dc, math.hypot(dr, dc)) for dr, dc in NEIGHBORS]
                 while queue:
                     distance, (row, column) = heapq.heappop(queue)
                     if distance > distances[row, column]:
@@ -111,17 +160,25 @@ class TravelModel:
             for goal in goals:
                 self._field(goal)
 
-    def distance(self, start, goal):
+    def estimate(self, start, goal):
+        """Return reachability and a distance for allocation, never a path for motion."""
         straight = math.hypot(goal[0]-start[0], goal[1]-start[1])
-        if self.grid is None or straight < 1e-6:
-            return straight*(self.detour if straight > 1e-6 else 1.)
+        if self.disconnected(start, goal):
+            return Reachability.DISCONNECTED, math.inf
+        if self.grid is None:
+            return Reachability.UNKNOWN, straight*self.detour
         cell, snap = self._free_cell(start)
         if cell is None:
-            return straight*self.detour
+            return Reachability.UNKNOWN, straight*self.detour
         value = self._field(goal)[cell]
         if not math.isfinite(value):
-            return straight*self.detour
-        return max(straight, value*self.cell+snap)
+            return Reachability.UNKNOWN, straight*self.detour
+        status = (Reachability.REACHABLE if self._component_at(start) and self._component_at(goal)
+                  else Reachability.UNKNOWN)
+        return status, 0. if straight < 1e-6 else max(straight, value*self.cell+snap)
+
+    def distance(self, start, goal):
+        return self.estimate(start, goal)[1]
 
     def time(self, start, goal):
         distance = self.distance(start, goal)
@@ -134,7 +191,7 @@ class TaskSpec:
     id: str
     target: str
     kind: str                 # 'normal' or 'cooperative'
-    slots: list               # [[x, y, yaw], ...]; first one (normal) or two (cooperative) used.
+    slots: list               # Candidate poses. Choose one for normal or two for cooperative.
     staging: list             # Wait pose per slot, outside the rescue radius.
     hold: float               # Remaining dwell time.
     depends_on: list = field(default_factory=list)
@@ -182,6 +239,33 @@ class Schedule:
         return {item.task: item for item in self.assignments}
 
 
+def slot_assignments(task, poses, travel, fixed=None):
+    """Yield distinct robot/slot pairings that the map has not ruled out.
+
+    Fixed assignments are validated by the same constraints as searched
+    assignments so stale, incomplete or duplicate-slot commitments cannot
+    bypass the reachability and cooperative-pair checks.
+    """
+    eligible = {name: {slot for slot, goal in enumerate(task.slots)
+                       if not travel.disconnected(pose, goal)}
+                for name, pose in poses.items()}
+    if fixed is not None:
+        options = [tuple(fixed.items())]
+    else:
+        options = (tuple(zip(robots, slots))
+                   for slots in combinations(range(len(task.slots)), task.robots_needed)
+                   for robots in permutations(poses, task.robots_needed))
+    for option in options:
+        robots = [robot for robot, _ in option]
+        slots = [slot for _, slot in option]
+        if (len(option) != task.robots_needed or len(set(robots)) != task.robots_needed
+                or any(type(slot) is not int for slot in slots)
+                or len(set(slots)) != task.robots_needed):
+            continue
+        if all(slot in eligible.get(robot, ()) for robot, slot in option):
+            yield option
+
+
 def plan_schedule(tasks, robots, travel, now, done=None, fixed=None, reservations=None,
                   departure_time=0., time_budget=1.):
     """Best schedule for ``tasks`` (dict id -> TaskSpec) with ``robots`` (list of RobotSpec).
@@ -211,24 +295,23 @@ def plan_schedule(tasks, robots, travel, now, done=None, fixed=None, reservation
 
     def arrival(state, robot, task, slot, ready):
         ready_at, pose = state[robot]
-        direct = ready_at+leg(pose, task.slots[slot])
+        goal = task.slots[slot]
+        duration = leg(pose, goal)
+        direct = ready_at+duration
         if direct >= ready-1e-9:
             return direct, False
         staging = task.staging[slot]
-        return max(ready_at+leg(pose, staging), ready)+leg(staging, task.slots[slot]), True
+        to_staging, to_slot = leg(pose, staging), leg(staging, goal)
+        if not math.isfinite(to_staging + to_slot):
+            return ready+duration, False
+        return max(ready_at+to_staging, ready)+to_slot, True
 
     def assign(state, reserved, finish, task):
         ready = max([finish[value] for value in task.depends_on] + [now])
-        if task.id in fixed:
-            options = [tuple(fixed[task.id].items())]
-        else:
-            free = [name for name in names if not reserved.get(name)]
-            options = [tuple(zip(group, range(task.robots_needed)))
-                       for group in permutations(free, task.robots_needed)]
+        poses = {name: state[name][1] for name in names
+                 if not reserved.get(name) or (task.id in fixed and reserved[name][0] == task.id)}
         chosen = None
-        for option in options:
-            if any(reserved.get(robot) and reserved[robot][0] != task.id for robot, _ in option):
-                continue
+        for option in slot_assignments(task, poses, travel, fixed.get(task.id)):
             timing = {robot: arrival(state, robot, task, slot, ready) for robot, slot in option}
             start = max(value[0] for value in timing.values())
             key = (start+task.hold, sum(value[0] for value in timing.values()), option)
@@ -245,11 +328,6 @@ def plan_schedule(tasks, robots, travel, now, done=None, fixed=None, reservation
 
     initial_state = {robot.name: (max(robot.ready_at, now), tuple(robot.pose[:2])) for robot in robots}
     initial_reserved = {robot: list(values) for robot, values in reservations.items() if values}
-    dependants = {task_id: set() for task_id in tasks}
-    for task in tasks.values():
-        for value in task.depends_on:
-            if value in dependants:
-                dependants[value].add(task.id)
 
     def search(state, reserved, finish, scheduled, assignments, makespan, cost):
         if time.monotonic() > deadline:

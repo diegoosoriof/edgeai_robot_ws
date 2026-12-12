@@ -71,12 +71,12 @@ class Navigation:
                 and all(client.server_is_ready() for client in self.backups.values())
                 and all(client.service_is_ready() for client in self.costmaps.values()))
 
-    def send(self, client, goal):
+    def send(self, client, goal, feedback_callback=None):
         job = Job()
         if not client.server_is_ready():
             job.status = 'FAILED'
             return job
-        future = client.send_goal_async(goal)
+        future = client.send_goal_async(goal, feedback_callback=feedback_callback)
         future.add_done_callback(lambda done: self.accepted(job, done))
         return job
 
@@ -114,18 +114,22 @@ class Navigation:
         goal.pose = pose_message(values, self.node.get_clock().now().to_msg())
         self.jobs[robot] = self.send(self.clients[robot], goal)
 
-    def navigate_pose(self, robot, values):
+    def navigate_pose(self, robot, values, feedback_callback=None):
         """NavigateToPose to a map-frame [x, y, yaw] given for base_footprint."""
         goal = NavigateToPose.Goal()
         goal.pose = pose_message(shift_pose(values, self.control_offset), self.node.get_clock().now().to_msg())
-        self.jobs[robot] = self.send(self.clients[robot], goal)
+        job = self.send(self.clients[robot], goal, feedback_callback=feedback_callback)
+        self.jobs[robot] = job
+        return job
 
     def backup(self, robot, distance, speed=.1):
         goal = BackUp.Goal()
         goal.target.x = float(distance)
         goal.speed = float(speed)
         goal.time_allowance.sec = int(distance/speed)+6
-        self.jobs[robot] = self.send(self.backups[robot], goal)
+        job = self.send(self.backups[robot], goal)
+        self.jobs[robot] = job
+        return job
 
     def cancel(self, robot):
         """Cancel one robot's navigation job, leaving the others running."""

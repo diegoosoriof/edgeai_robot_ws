@@ -102,4 +102,5 @@ def test_prompt_lists_the_configured_targets_and_robot_count():
     messages = build_messages('Rescue S1, then C1.', catalog, 2)
     assert messages[0]['role'] == 'system' and 'depends_on' in messages[0]['content']
     assert 'S1: type=normal, marker_id=1' in messages[1]['content']
-    assert 'Available robots: 2' in messages[1]['content']
+    assert 'Configured robot count: 2' in messages[1]['content']
+    assert 'Live availability is not known' in messages[1]['content']

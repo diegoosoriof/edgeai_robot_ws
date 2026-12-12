@@ -18,67 +18,150 @@ CONFIG_TYPES = {'single_rescue': 'normal', 'normal': 'normal',
 
 def target_catalog(config):
     """Targets known to the team system, keyed by target name."""
-    return {name: {'name': name, 'marker_id': target.get('id'),
-                   'type': CONFIG_TYPES.get(target.get('type'), 'normal')}
+    return {name: {'name': name, 'target_id': name, 'marker_id': target.get('id'),
+                   'type': CONFIG_TYPES.get(target.get('type'), 'normal'),
+                   'robots_required': 2 if CONFIG_TYPES.get(target.get('type'), 'normal') == 'cooperative' else 1}
             for name, target in config['targets'].items()}
 
 
-SYSTEM_PROMPT = """You are the mission interpreter of a multi-robot search-and-rescue system.
-Convert the operator's natural-language instruction into a structured mission plan.
+SYSTEM_PROMPT = """You interpret one initial natural-language rescue instruction.
+Return exactly one JSON object with exactly these top-level fields:
+{"status":"accepted|rejected|unsupported|clarification_required","tasks":[...],"reason":"..."}
 
-You decide WHAT must be done and in which order. You never choose robots, paths or motions;
-the multi-robot coordinator assigns robots automatically.
+For status "accepted", use a non-empty tasks list and an empty reason. Each task has exactly:
+{"id":"unique short id","target":"configured target_id or marker_id","type":"normal|cooperative",
+ "depends_on":["task ids that must be completed first"],"priority":0}
+The priority field is optional and must be an integer. For all other statuses, tasks must be [] and
+reason must explain the rejection, unsupported request, or clarification needed.
 
-Task types:
-- "normal": one robot reaches the target's rescue zone and stays there.
-- "cooperative": two robots occupy the target's two rescue zones simultaneously.
-Use the type listed for each known target.
+Use only target_id and marker_id values listed in the user message. The configured target catalog is
+authoritative: "normal" requires one distinct robot and "cooperative" requires two. Do not change
+the configured rescue type. Never output robot identities or assignments, coordinates, rescue
+geometry, navigation goals, or movement commands. Robot allocation and all physical feasibility
+checks belong to the deterministic coordinator.
 
-Reply with ONLY one JSON object, no prose, using this schema:
-{
-  "tasks": [
-    {"id": "<short unique id>", "target": "<known target name>", "type": "normal|cooperative",
-     "depends_on": ["<ids of tasks that must be COMPLETED before this one starts>"],
-     "priority": <integer, higher = more urgent, default 0>}
-  ],
-  "notes": "<one short sentence about ambiguities or constraints you could not encode>"
-}
+This interface accepts only a single initial set of rescues for configured targets. Mark explicit
+robot selection, creating virtual/new targets, changing an active mission, live task updates, direct
+movement/coordinate requests, and other unsupported work as "unsupported". If the requested target,
+order, or meaning is ambiguous, use "clarification_required"; do not guess.
 
-Rules:
-- One task per target to rescue. Only include targets the instruction asks for;
-  "all targets"/"everyone" means every known target.
-- Encode "after X", "once X is done", "then", "finally" as depends_on edges.
-- Tasks that may happen at the same time ("and", "meanwhile", "in parallel") get no edge between them.
-- Use priority only for soft preferences ("urgent", "first if possible") that are not strict ordering.
-- If the instruction names a target that is not in the known list, still include it with that
-  name; the system will reject it and report why.
-- Never invent dependencies that the instruction does not imply.
-
-Example (target names here are illustrative only):
-Instruction: "First rescue T2. After T2 is completed, rescue T1 and T3. Finally, after both T1 and T3
-are completed, use two robots to cooperatively rescue TC1."
-{"tasks": [
-  {"id": "t2", "target": "T2", "type": "normal", "depends_on": [], "priority": 0},
-  {"id": "t1", "target": "T1", "type": "normal", "depends_on": ["t2"], "priority": 0},
-  {"id": "t3", "target": "T3", "type": "normal", "depends_on": ["t2"], "priority": 0},
-  {"id": "tc1", "target": "TC1", "type": "cooperative", "depends_on": ["t1", "t3"], "priority": 0}
-], "notes": ""}"""
+Create one task per requested target. Use dependency edges only for explicit ordering such as
+"before", "after", "once completed", or "then". Wording such as "and", "meanwhile", or "in parallel"
+does not impose an edge. Do not invent ordering constraints. Never silently omit, merge, or repair a
+requested task to make a plan executable."""
 
 
-def build_messages(instruction, catalog, num_robots, context=None):
+def build_messages(instruction, catalog, num_robots, context=None, robot_ids=None):
     """Chat messages (OpenAI format) for one instruction."""
-    lines = [f'- {name}: type={item["type"]}, marker_id={item["marker_id"]}'
+    lines = [f'- {name}: type={item["type"]}, marker_id={json.dumps(item["marker_id"])}, '
+             f'target_id={json.dumps(item.get("target_id", name))}, '
+             f'distinct_robots_required={item.get("robots_required", 2 if item["type"] == "cooperative" else 1)}'
              for name, item in catalog.items()]
-    user = (f'Known targets:\n' + '\n'.join(lines) +
-            f'\n\nAvailable robots: {num_robots}' +
-            (f'\nCurrent state: {json.dumps(context, sort_keys=True)}' if context else '') +
-            f'\n\nInstruction: "{instruction.strip()}"\n\nReturn the JSON mission plan.')
+    names = list(robot_ids or [])
+    fleet = (f'Selected/configured robot identities: {json.dumps(names)}; '
+             f'count={num_robots}. These identities are not confirmed live-available; '
+             'the coordinator checks readiness and availability before dispatch.')
+    if not names:
+        fleet = (f'Configured robot count: {num_robots}; identities were not supplied. '
+                 'Live availability is not known to the interpreter.')
+    user = ('Known configured targets:\n' + '\n'.join(lines) +
+            f'\n\n{fleet}' +
+            (f'\n\nAdditional mission context: {json.dumps(context, sort_keys=True)}' if context else '') +
+            f'\n\nInstruction as a JSON string: {json.dumps(instruction.strip(), ensure_ascii=True)}'
+            '\n\nReturn only the required JSON object.')
     return [{'role': 'system', 'content': SYSTEM_PROMPT}, {'role': 'user', 'content': user}]
 
 
 def repair_message(errors):
-    return {'role': 'user', 'content': 'Your previous reply could not be used: ' + '; '.join(errors) +
-            '. Reply again with ONLY the corrected JSON object.'}
+    return {'role': 'user', 'content': 'Your previous reply was malformed or incomplete: ' +
+            '; '.join(errors) + '. Return only the required JSON object, preserving the instruction.'}
+
+
+class StrictPlanError(ValueError):
+    """An instruction response cannot be accepted as a complete executable plan."""
+
+
+def validate_instruction_response(raw, catalog, robot_ids):
+    """All-or-nothing validation for new instruction-derived plans.
+
+    The legacy ``validate_plan`` remains permissive for existing structured-plan consumers.
+    """
+    if not isinstance(raw, dict):
+        raise StrictPlanError('expected a JSON object')
+    if set(raw) != {'status', 'tasks', 'reason'}:
+        raise StrictPlanError('response must contain exactly status, tasks, and reason')
+    status, tasks, reason = raw['status'], raw['tasks'], raw['reason']
+    if status not in ('accepted', 'rejected', 'unsupported', 'clarification_required'):
+        raise StrictPlanError('status must be accepted, rejected, unsupported, or clarification_required')
+    if not isinstance(reason, str):
+        raise StrictPlanError('reason must be a string')
+    if not isinstance(tasks, list):
+        raise StrictPlanError('tasks must be a list')
+    if status != 'accepted':
+        if tasks or not reason.strip():
+            raise StrictPlanError('non-accepted outcomes require no tasks and a non-empty reason')
+        outcome = 'clarification_required' if status == 'clarification_required' else 'rejected'
+        category = 'unsupported' if status == 'unsupported' else status
+        return {'outcome': outcome, 'category': category, 'reason': reason, 'plan': None}
+    if reason.strip():
+        raise StrictPlanError('accepted responses must have an empty reason')
+    if not tasks:
+        raise StrictPlanError('accepted plans must contain at least one task')
+    if not isinstance(robot_ids, (list, tuple)) or not robot_ids or any(
+            not isinstance(name, str) or not name for name in robot_ids):
+        raise StrictPlanError('the selected fleet must contain configured robot identities')
+
+    task_fields = {'id', 'target', 'type', 'depends_on'}
+    task_ids, target_ids = set(), set()
+    normalized = []
+    for index, item in enumerate(tasks):
+        if not isinstance(item, dict):
+            raise StrictPlanError(f'task {index} must be an object')
+        if set(item)-({'priority'} | task_fields) or not task_fields <= set(item):
+            raise StrictPlanError(f'task {index} has missing or unexpected fields')
+        task_id, reference = item['id'], item['target']
+        if (not isinstance(task_id, str) or
+                re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', task_id) is None):
+            raise StrictPlanError(f'task {index} has an invalid id')
+        if task_id in task_ids:
+            raise StrictPlanError(f'duplicate task id {task_id!r}')
+        task_ids.add(task_id)
+        if not isinstance(reference, str):
+            raise StrictPlanError(f'task {task_id} target must be a configured target_id or marker_id string')
+        target = _resolve_target(reference, catalog)
+        if target is None:
+            raise StrictPlanError(f'task {task_id} references unknown target {reference!r}')
+        if target in target_ids:
+            raise StrictPlanError(f'duplicate or conflicting tasks for target {target!r}')
+        target_ids.add(target)
+        kind = item['type']
+        if not isinstance(kind, str) or kind not in TASK_TYPES:
+            raise StrictPlanError(f'task {task_id} has an unsupported rescue type')
+        if kind != catalog[target]['type']:
+            raise StrictPlanError(f'task {task_id} type {kind!r} conflicts with configured type '
+                                  f'{catalog[target]["type"]!r} for {target}')
+        depends = item['depends_on']
+        if not isinstance(depends, list) or any(not isinstance(value, str) for value in depends):
+            raise StrictPlanError(f'task {task_id} depends_on must be a list of task ids')
+        if len(set(depends)) != len(depends) or task_id in depends:
+            raise StrictPlanError(f'task {task_id} has duplicate or self dependencies')
+        priority = item.get('priority', 0)
+        if type(priority) is not int:
+            raise StrictPlanError(f'task {task_id} priority must be an integer')
+        normalized.append({'id': task_id, 'target': target, 'type': kind,
+                           'depends_on': list(depends), 'priority': priority})
+
+    for task in normalized:
+        unknown = set(task['depends_on'])-task_ids
+        if unknown:
+            raise StrictPlanError(f'task {task["id"]} has unknown prerequisites {sorted(unknown)}')
+    validated = validate_plan({'tasks': normalized}, catalog, len(robot_ids))
+    if not validated['valid'] or validated['rejected'] or validated['warnings'] or len(validated['tasks']) != len(tasks):
+        details = [item['reason'] for item in validated['rejected']]
+        details.extend(validated['warnings'])
+        raise StrictPlanError('; '.join(details) or validated['reason'] or 'plan validation failed')
+    return {'outcome': 'accepted', 'category': 'accepted', 'reason': '',
+            'plan': validated}
 
 
 def extract_json(text):

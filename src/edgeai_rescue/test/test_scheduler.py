@@ -7,7 +7,9 @@ from pathlib import Path
 import numpy as np
 
 from edgeai_rescue.geometry import OccupancyGrid
-from edgeai_rescue.scheduler import RobotSpec, TaskSpec, TravelModel, plan_schedule
+from edgeai_rescue.scheduler import (
+    Reachability, RobotSpec, TaskSpec, TravelModel, plan_schedule, slot_assignments,
+)
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -96,6 +98,29 @@ def test_committed_tasks_keep_their_robots():
     assert schedule.by_task()['b'].robots == {'r2': 0}
 
 
+def test_fixed_assignments_must_use_distinct_valid_slots_and_reachable_robots():
+    spec = task('cooperative', 5, 5, 'cooperative')[1]
+    robots = {'left': (.25, .25), 'right': (.75, .25)}
+    assert list(slot_assignments(spec, robots, TRAVEL, {'missing': 0, 'right': 1})) == []
+    assert list(slot_assignments(spec, robots, TRAVEL, {'left': 0, 'right': 0})) == []
+    assert list(slot_assignments(spec, robots, TRAVEL, {'left': 0})) == []
+
+
+def test_reservations_keep_multiple_committed_tasks_in_robot_order():
+    tasks = dict([task('a', 0, 5), task('b', 0, 10), task('c', 10, 5)])
+    robots = [RobotSpec('r1', (0, 0), 0.), RobotSpec('r2', (10, 0), 0.)]
+    schedule = plan_schedule(
+        tasks, robots, TRAVEL, 0.,
+        fixed={'a': {'r1': 0}, 'b': {'r1': 0}},
+        reservations={'r1': ['a', 'b']})
+    assert schedule is not None
+    assignments = schedule.by_task()
+    assert assignments['a'].robots == {'r1': 0}
+    assert assignments['b'].robots == {'r1': 0}
+    assert assignments['a'].finish <= assignments['b'].start
+    assert assignments['c'].robots == {'r2': 0}
+
+
 def test_completed_prerequisites_and_priorities():
     tasks = dict([task('b', 0, 5, after=['a']), task('c', 0, -5, priority=5), task('d', 0, -5.0001)])
     robots = [RobotSpec('r1', (0, 0), 0.)]
@@ -113,6 +138,29 @@ def load_reference_grid():
     image = np.frombuffer(header[4], dtype=np.uint8)[:width*height].reshape(height, width)
     data = np.where(image < 128, 100, 0)[::-1]  # map_server: first PGM row is the top.
     return OccupancyGrid(data, .025, (-.25, -.25, 0.))
+
+
+def wall_grid(*, unknown=False):
+    data = np.zeros((20, 20), dtype=np.int16)
+    data[:, 10] = -1 if unknown else 100
+    return OccupancyGrid(data, .05)
+
+
+def test_unknown_routes_remain_distinct_from_proven_disconnection():
+    unknown = TravelModel(wall_grid(unknown=True), speed=1., overhead=0.)
+    disconnected = TravelModel(wall_grid(), speed=1., overhead=0.)
+    start, goal = (.25, .25), (.75, .25)
+    assert unknown.estimate(start, goal)[0] == Reachability.UNKNOWN
+    assert math.isfinite(unknown.time(start, goal))
+    assert disconnected.estimate(start, goal) == (Reachability.DISCONNECTED, math.inf)
+
+
+def test_cooperative_assignment_needs_two_reachable_robots():
+    model = TravelModel(wall_grid(), speed=1., overhead=0.)
+    spec = TaskSpec('cooperative', 'C', 'cooperative',
+                    [[.75, .2, 0.], [.85, .3, 0.]], [[.75, .6, 0.], [.85, .6, 0.]], 10.)
+    poses = {'left': (.25, .25), 'right': (.75, .25)}
+    assert list(slot_assignments(spec, poses, model)) == []
 
 
 def test_travel_model_follows_corridors_on_the_reference_map():

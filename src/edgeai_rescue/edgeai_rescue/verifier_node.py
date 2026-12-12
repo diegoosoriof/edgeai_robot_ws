@@ -61,8 +61,10 @@ class VerifierNode(Node):
                 self.ready_counts[robot] = self.ready_counts[robot]+1 if valid else 0
             result['localized'][robot] = valid and self.ready_counts[robot] >= self.config['localization']['ready_samples']
         result['run_id'] = self.run_id
+        result['map_frame'] = self.config['map_frame']
         result['poses'] = {robot: {'x': item.pose.x, 'y': item.pose.y, 'yaw': item.pose.yaw,
-                                   'tf_stamp': item.tf_stamp, 'xy_variance': item.xy_variance,
+                                   'tf_stamp': item.tf_stamp, 'pose_stamp': item.pose_stamp,
+                                   'scan_stamp': item.scan_stamp, 'xy_variance': item.xy_variance,
                                    'yaw_variance': item.yaw_variance}
                            for robot, item in poses.items() if item.pose.finite}
         self.status_pub.publish(String(data=json.dumps(result, allow_nan=False)))

@@ -21,6 +21,9 @@ setup(
     entry_points={'console_scripts': [
         'mission = edgeai_rescue.mission_node:main',
         'task_executor = edgeai_rescue.executor_node:main',
+        'gazebo_edge = edgeai_rescue.gazebo_edge:main',
+        'gazebo_bridge = edgeai_rescue.gazebo_bridge:main',
+        'edge_client = edgeai_rescue.edge_client:main',
         'llm_planner = edgeai_rescue.llm_node:main',
         'verifier = edgeai_rescue.verifier_node:main',
         'peer_obstacles = edgeai_rescue.peer_node:main',

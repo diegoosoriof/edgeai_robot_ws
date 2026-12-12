@@ -9,13 +9,9 @@ done and in which order; robot allocation stays in the executor. Every request
 is recorded: instruction, prompt, raw replies, plan, model and latency.
 """
 
-from datetime import datetime, timezone
 import json
 import os
 import threading
-import time
-import urllib.error
-import urllib.request
 import uuid
 
 import rclpy
@@ -23,46 +19,13 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
-from .mission_plan import build_messages, extract_json, repair_message, target_catalog, validate_plan
+from .instruction_interpreter import interpret_instruction
+from .llm_client import LLMClient
+from .mission_plan import target_catalog
 from .ros_support import JsonEvidence, LATCHED, load_config
 
 
 PLAN_QOS = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
-
-
-class LLMClient:
-    """Minimal OpenAI-compatible chat client using only the standard library."""
-
-    def __init__(self, api_base, api_key='', timeout=60.):
-        self.api_base, self.api_key, self.timeout = api_base.rstrip('/'), api_key, timeout
-
-    def request(self, path, payload=None):
-        headers = {'Content-Type': 'application/json'}
-        if self.api_key:
-            headers['Authorization'] = f'Bearer {self.api_key}'
-        data = json.dumps(payload).encode() if payload is not None else None
-        request = urllib.request.Request(self.api_base+path, data=data, headers=headers,
-                                         method='POST' if data is not None else 'GET')
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            return json.loads(response.read().decode())
-
-    def models(self):
-        return [item['id'] for item in self.request('/models').get('data', [])]
-
-    def chat(self, model, messages, temperature=0., max_tokens=1024, json_mode=True):
-        payload = {'model': model, 'messages': messages, 'temperature': temperature,
-                   'max_tokens': max_tokens, 'stream': False}
-        if json_mode:
-            payload['response_format'] = {'type': 'json_object'}
-        try:
-            body = self.request('/chat/completions', payload)
-        except urllib.error.HTTPError as error:
-            if not json_mode or error.code not in (400, 422):
-                raise
-            # Some servers do not implement response_format; the prompt still asks for JSON.
-            payload.pop('response_format')
-            body = self.request('/chat/completions', payload)
-        return body['choices'][0]['message'].get('content') or '', body
 
 
 class LLMPlannerNode(Node):
@@ -71,18 +34,20 @@ class LLMPlannerNode(Node):
         self.config = load_config(self)
         self.catalog = target_catalog(self.config)
         self.num_robots = len(self.config['robots'])
-        self.declare_parameter('api_base', 'http://localhost:8000/v1')
+        self.declare_parameter('api_base', 'http://127.0.0.1:8000/v1')
         self.declare_parameter('model', '')  # Empty: first model listed by the server.
         self.declare_parameter('api_key', '')  # Falls back to the LLM_API_KEY environment variable.
         self.declare_parameter('temperature', 0.)
         self.declare_parameter('max_tokens', 1024)
         self.declare_parameter('timeout', 120.)
+        self.declare_parameter('overall_timeout', 180.)
+        self.declare_parameter('max_response_bytes', 1000000)
         self.declare_parameter('json_mode', True)
         self.declare_parameter('max_attempts', 3)
         self.declare_parameter('evidence_dir', 'rescue_evidence')
         value = self.get_parameter
         self.client = LLMClient(value('api_base').value, value('api_key').value or os.environ.get('LLM_API_KEY', ''),
-                                value('timeout').value)
+                                value('timeout').value, value('max_response_bytes').value)
         self.model = value('model').value
         self.evidence = JsonEvidence(value('evidence_dir').value, 'llm_records.jsonl')
         self.busy = threading.Lock()
@@ -109,55 +74,41 @@ class LLMPlannerNode(Node):
         threading.Thread(target=self.interpret, args=(instruction,), daemon=True).start()
 
     def interpret(self, instruction):
-        plan_id = datetime.now(timezone.utc).strftime('plan_%Y%m%dT%H%M%SZ_')+uuid.uuid4().hex[:4]
-        record = {'plan_id': plan_id, 'wall_time': datetime.now(timezone.utc).isoformat(),
-                  'ros_time': self.get_clock().now().nanoseconds*1e-9, 'instruction': instruction,
-                  'api_base': self.client.api_base, 'replies': [], 'errors': []}
+        request_id = uuid.uuid4().hex
         try:
-            self.publish_status('interpreting', plan_id=plan_id, instruction=instruction)
-            if not self.model:
-                models = self.client.models()
-                if not models:
-                    raise RuntimeError('LLM server lists no models; set the model parameter')
-                self.model = models[0]
-            record['model'] = self.model
-            messages = build_messages(instruction, self.catalog, self.num_robots)
-            record['messages'] = list(messages)
-            plan, started = None, time.monotonic()
-            for attempt in range(max(1, self.get_parameter('max_attempts').value)):
-                content, body = self.client.chat(self.model, messages, self.get_parameter('temperature').value,
-                                                 self.get_parameter('max_tokens').value,
-                                                 self.get_parameter('json_mode').value)
-                record['replies'].append({'content': content, 'model': body.get('model'),
-                                          'system_fingerprint': body.get('system_fingerprint'),
-                                          'usage': body.get('usage')})
-                try:
-                    plan = validate_plan(extract_json(content), self.catalog, self.num_robots)
-                    if plan['valid'] or 'cycle' not in plan['reason']:
-                        break
-                    errors = [plan['reason']]
-                except ValueError as error:
-                    plan, errors = None, [str(error)]
-                record['errors'].extend(errors)
-                self.get_logger().warning(f'LLM reply {attempt+1} unusable: {errors[0]}')
-                messages = messages+[{'role': 'assistant', 'content': content}, repair_message(errors)]
-            record['latency'] = time.monotonic()-started
-            if plan is None:
-                plan = {'valid': False, 'reason': f'no parsable plan: {record["errors"][-1]}', 'tasks': [],
-                        'rejected': [], 'warnings': [], 'notes': ''}
-            plan.update({'plan_id': plan_id, 'instruction': instruction, 'model': self.model,
-                         'served_model': record['replies'][-1]['model'] if record['replies'] else None})
-            record['plan'] = plan
+            self.publish_status('interpreting', request_id=request_id, instruction=instruction)
+            result = interpret_instruction(
+                instruction, self.catalog, list(self.config['robots']), self.client, model=self.model,
+                overall_timeout=self.get_parameter('overall_timeout').value,
+                max_attempts=self.get_parameter('max_attempts').value,
+                max_tokens=self.get_parameter('max_tokens').value,
+                temperature=self.get_parameter('temperature').value,
+                json_mode=self.get_parameter('json_mode').value, request_id=request_id)
+            if result['model']:
+                self.model = result['model']
+            accepted = result['outcome'] == 'accepted'
+            plan = result['plan'] if accepted else {
+                'valid': False, 'reason': result['reason'], 'tasks': [], 'rejected': [],
+                'warnings': [], 'notes': '',
+            }
+            plan.update({'plan_id': request_id, 'instruction': instruction, 'model': self.model,
+                         'served_model': result['served_model']})
+            record = result['evidence']
+            record.update({'plan_id': request_id, 'ros_time': self.get_clock().now().nanoseconds*1e-9,
+                           'plan': plan, 'latency': result['inference_duration'],
+                           'replies': record['raw_outputs'], 'errors': record['validation_errors']})
+            self.evidence.write(record)
             self.plan_pub.publish(String(data=json.dumps(plan)))
             self.log_plan(plan, record['latency'])
-            self.publish_status('done' if plan['valid'] else 'invalid', plan_id=plan_id, reason=plan['reason'],
+            state = 'done' if accepted else (
+                'clarification_required' if result['outcome'] == 'clarification_required' else 'invalid')
+            self.publish_status(state, plan_id=request_id, outcome=result['outcome'],
+                                category=result['category'], reason=result['reason'],
                                 tasks=len(plan['tasks']), rejected=plan['rejected'])
-        except (OSError, RuntimeError, KeyError, ValueError, json.JSONDecodeError) as error:
-            record['errors'].append(f'{type(error).__name__}: {error}')
-            self.get_logger().error(f'LLM request failed: {error}; no plan published, robots stay safe')
-            self.publish_status('error', plan_id=plan_id, reason=str(error))
+        except OSError as error:
+            self.get_logger().error(f'Could not persist LLM evidence: {error}; no plan was published')
+            self.publish_status('error', request_id=request_id, reason=str(error))
         finally:
-            self.evidence.write(record)
             self.busy.release()
 
     def log_plan(self, plan, latency):
