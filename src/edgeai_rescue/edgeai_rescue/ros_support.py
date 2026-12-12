@@ -68,6 +68,9 @@ class PoseMonitor:
         self.poses, self.scans, self.pending = {}, {}, {}
         self.clients, self.subscriptions = {}, []
         self.seed_clients, self.seed_futures = {}, {}
+        initialization = config['localization'].get('initialization', 'configured')
+        if initialization not in ('configured', 'global'):
+            raise ValueError('localization.initialization must be configured or global')
         for robot in config['robots']:
             self.subscriptions.extend([
                 node.create_subscription(PoseWithCovarianceStamped, f'/{robot}/amcl_pose',
@@ -76,13 +79,14 @@ class PoseMonitor:
                                          lambda msg, name=robot: self.scans.update({name: msg}), qos_profile_sensor_data),
             ])
             self.clients[robot] = node.create_client(Empty, f'/{robot}/request_nomotion_update')
-            self.seed_clients[robot] = node.create_client(SetInitialPose, f'/{robot}/set_initial_pose')
+            if initialization == 'configured':
+                self.seed_clients[robot] = node.create_client(SetInitialPose, f'/{robot}/set_initial_pose')
         self.timer = steady_timer(node, .8, self.nomotion_updates)
 
     def nomotion_updates(self):
         for robot, client in self.clients.items():
-            seed = self.seed_clients[robot]
-            if robot not in self.seed_futures:
+            seed = self.seed_clients.get(robot)
+            if seed is not None and robot not in self.seed_futures:
                 if not seed.service_is_ready() or self.node.get_clock().now().nanoseconds <= 0:
                     continue
                 start = self.config['robots'][robot]

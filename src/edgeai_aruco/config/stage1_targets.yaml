@@ -1,0 +1,14 @@
+# ArUco_Targets.pdf, page 1. Locations come from map-frame camera observations.
+dictionary: DICT_4X4_50
+marker_size: 0.16
+targets:
+  1: [S1, single_rescue, 1]
+  2: [C1, cooperative_rescue, 2]
+  3: [S2, single_rescue, 1]
+  4: [S3, single_rescue, 1]
+  5: [S4, single_rescue, 1]
+  6: [C2, cooperative_rescue, 2]
+  7: [C3, cooperative_rescue, 2]
+  8: [S5, single_rescue, 1]
+  9: [S6, single_rescue, 1]
+  10: [C4, cooperative_rescue, 2]

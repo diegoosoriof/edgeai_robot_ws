@@ -1,0 +1,5 @@
+# Gazebo spawn positions. The Stage 1 localizers receive scans and odometry.
+robot1: {x: 0.70, y: 0.70, yaw: 1.570796326795}
+robot2: {x: 0.55, y: 2.55, yaw: 0.6}
+robot3: {x: 4.55, y: 0.55, yaw: 2.45}
+robot4: {x: 4.52, y: 4.47, yaw: -0.25}

@@ -6,8 +6,17 @@ if [[ ! -x "$_EDGEAI_WS/.pixi/envs/default/bin/ros2" || ! -f "$_EDGEAI_WS/instal
     return 1
 fi
 export PATH="$_EDGEAI_WS/.pixi/envs/default/bin:$PATH"
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
-export CYCLONEDDS_URI="file://$_EDGEAI_WS/src/edgeai_robot_description/config/rescue_simulation_dds.xml"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
+if [[ "${EDGEAI_RUNTIME:-simulation}" == hardware ]]; then
+    export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+    # A shell previously used for simulation may still have the loopback config.
+    if [[ "${CYCLONEDDS_URI:-}" == "file://$_EDGEAI_WS/src/edgeai_robot_description/config/rescue_simulation_dds.xml" ]]; then
+        unset CYCLONEDDS_URI
+    fi
+else
+    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+    export CYCLONEDDS_URI="file://$_EDGEAI_WS/src/edgeai_robot_description/config/rescue_simulation_dds.xml"
+fi
 export ROS_LOG_DIR="$_EDGEAI_WS/log/runtime" ROS_HOME="$_EDGEAI_WS/.ros"
 # Generated ROS setup scripts do not support Bash nounset.
 _EDGEAI_NOUNSET=false

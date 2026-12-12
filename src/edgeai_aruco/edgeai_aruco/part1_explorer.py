@@ -19,17 +19,32 @@ class Part1Explorer(MRTSPExplorerNode):
         super().__init__()
         self.run_enabled = False
         self.scan_in_progress = False
+        self.final_sweep_attempted = False
+        self.sweep_handle = None
         self.spin_client = ActionClient(self, Spin, '/spin')
+        latch = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.stopped_pub = self.create_publisher(Bool, '/part1/explorer_stopped', latch)
         self.create_subscription(
-            Bool, '/part1/run_enabled', self.on_start,
-            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            Bool, '/part1/run_enabled', self.on_run_enabled, latch,
         )
+        self.publish_stopped()
         self.get_logger().info('Part 1 explorer ready; waiting for /part1/start')
 
-    def on_start(self, message):
-        if message.data and not self.run_enabled:
-            self.run_enabled = True
+    def on_run_enabled(self, message):
+        if self.run_enabled == message.data:
+            return
+        self.run_enabled = message.data
+        if self.run_enabled:
             self.get_logger().info('Part 1 start received; planning frontier goals')
+        else:
+            if self.goal_in_progress:
+                self._request_active_goal_cancel('Stage 1 finished')
+            if self.sweep_handle is not None:
+                self.sweep_handle.cancel_goal_async()
+        self.publish_stopped()
+
+    def publish_stopped(self):
+        self.stopped_pub.publish(Bool(data=not (self.run_enabled or self.goal_in_progress or self.scan_in_progress)))
 
     def _on_timer(self):
         if not self.run_enabled or self.scan_in_progress:
@@ -57,6 +72,15 @@ class Part1Explorer(MRTSPExplorerNode):
             )
         return optimized_map, frontiers, map_adapter
 
+    def _handle_exploration_complete(self, robot_state, optimized_map_msg):
+        if not self.final_sweep_attempted:
+            self.final_sweep_attempted = True
+            if self.start_camera_sweep('No frontiers remain; sweeping the camera in place'):
+                # The turn may expose more of the live map. Let the next
+                # planning cycle check again before declaring completion.
+                return
+        super()._handle_exploration_complete(robot_state, optimized_map_msg)
+
     def _goal_result_callback(self, future, dispatch_id, goal_kind):
         current = dispatch_id == self.current_dispatch_id
         try:
@@ -64,33 +88,48 @@ class Part1Explorer(MRTSPExplorerNode):
         except Exception:
             status = None
         super()._goal_result_callback(future, dispatch_id, goal_kind)
-        if current and goal_kind == 'frontier' and status == GoalStatus.STATUS_SUCCEEDED:
+        if self.run_enabled and current and goal_kind == 'frontier' and status == GoalStatus.STATUS_SUCCEEDED:
             self.start_camera_sweep()
+        self.publish_stopped()
 
-    def start_camera_sweep(self):
+    def _goal_response_callback(self, future, dispatch_id, goal_kind):
+        super()._goal_response_callback(future, dispatch_id, goal_kind)
+        if not self.run_enabled and self.goal_handle is not None:
+            self._request_active_goal_cancel('Stage 1 finished while waiting for goal acceptance')
+        self.publish_stopped()
+
+    def start_camera_sweep(self, reason='Sweeping the camera after reaching a frontier'):
         if not self.spin_client.server_is_ready():
             self.get_logger().warning('Spin action unavailable; continuing exploration')
-            return
+            return False
         goal = Spin.Goal()
         goal.target_yaw = 2.0 * math.pi
         goal.time_allowance.sec = 25
         self.scan_in_progress = True
         self.spin_client.send_goal_async(goal).add_done_callback(self.on_sweep_response)
-        self.get_logger().info('Sweeping the camera after reaching a frontier')
+        self.get_logger().info(reason)
+        return True
 
     def on_sweep_response(self, future):
         try:
             handle = future.result()
             if handle is None or not handle.accepted:
                 self.scan_in_progress = False
+                self.publish_stopped()
                 return
+            self.sweep_handle = handle
+            if not self.run_enabled:
+                handle.cancel_goal_async()
             handle.get_result_async().add_done_callback(self.on_sweep_result)
         except Exception as error:
             self.scan_in_progress = False
+            self.publish_stopped()
             self.get_logger().warning(f'Camera sweep could not start: {error}')
 
     def on_sweep_result(self, future):
+        self.sweep_handle = None
         self.scan_in_progress = False
+        self.publish_stopped()
         try:
             self.get_logger().info(f'Camera sweep ended with status {future.result().status}')
         except Exception as error:

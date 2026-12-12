@@ -121,6 +121,13 @@ def launch_part2(context, share, description_share):
         params_path = temporary_path/f'{robot}_nav2.yaml'
         params = robot_parameters(template, robot, start, footprint, control_offset, include_peers=not single_edge,
                                   paddings=paddings)
+        if config['localization'].get('initialization') == 'global':
+            amcl = params[robot]['amcl']['ros__parameters']
+            amcl.pop('initial_pose', None)
+            actions.append(Node(
+                package='edgeai_aruco', executable='scan_initializer', namespace=robot,
+                output='screen', additional_env=env,
+                parameters=[common, {'base_frame': f'{robot}/drive_frame'}]))
         params_path.write_text(yaml.safe_dump(params, sort_keys=False))
         spawn = shift_pose([start['x'], start['y'], start['yaw']], control_offset)
         prefix = f'/{robot}'

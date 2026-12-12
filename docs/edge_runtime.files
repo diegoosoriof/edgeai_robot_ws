@@ -13,6 +13,7 @@ src/edgeai_rescue/edgeai_rescue/llm_client.py
 src/edgeai_rescue/edgeai_rescue/mission_plan.py
 src/edgeai_rescue/edgeai_rescue/organizer_diagnostics.py
 src/edgeai_rescue/edgeai_rescue/scheduler.py
+src/edgeai_rescue/edgeai_rescue/stage1_handoff.py
 src/edgeai_rescue/edgeai_rescue/verification.py
 src/edgeai_rescue/config/mission.yaml
 src/edgeai_rescue/config/edge_footprint.yaml

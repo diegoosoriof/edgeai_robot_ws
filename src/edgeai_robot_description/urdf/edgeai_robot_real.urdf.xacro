@@ -5,6 +5,8 @@
 
   <!-- Empty by default to preserve the single-robot topics and frames. -->
   <xacro:arg name="robot_namespace" default=""/>
+  <xacro:arg name="enable_rgbd" default="true"/>
+  <xacro:arg name="camera_rate" default="30"/>
   <xacro:property name="robot_namespace" value="$(arg robot_namespace)"/>
   <xacro:property name="topic_prefix" value="${'/' + robot_namespace if robot_namespace else ''}"/>
   <xacro:property name="frame_prefix" value="${robot_namespace + '/' if robot_namespace else ''}"/>
@@ -649,12 +651,13 @@
 <!-- Gazebo RGB-D Camera sensor                             -->
 <!-- ====================================================== -->
 
+<xacro:if value="$(arg enable_rgbd)">
 <gazebo reference="camera_link">
 
   <sensor name="rgbd_camera" type="rgbd_camera">
 
     <always_on>true</always_on>
-    <update_rate>30</update_rate>
+    <update_rate>$(arg camera_rate)</update_rate>
 
     <topic>${topic_prefix + '/camera' if robot_namespace else 'camera'}</topic>
 
@@ -682,6 +685,7 @@
   </sensor>
 
 </gazebo>
+</xacro:if>
 
 
 

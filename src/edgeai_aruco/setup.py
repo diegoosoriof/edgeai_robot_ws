@@ -25,5 +25,7 @@ setup(
         'generate_marker = edgeai_aruco.marker_model:main',
         'part1_recorder = edgeai_aruco.part1_record:main',
         'part1_explorer = edgeai_aruco.part1_explorer:main',
+        'part1_relay = edgeai_aruco.part1_relay:main',
+        'scan_initializer = edgeai_aruco.scan_initializer:main',
     ]},
 )

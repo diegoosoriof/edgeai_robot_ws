@@ -7,13 +7,23 @@ from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Header, Int32MultiArray
+from std_msgs.msg import Bool, Header, Int32MultiArray
 from tf2_ros import TransformBroadcaster
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
 
 from .detection import Calibration, Detector, positive_float, rotation_quaternion
+
+
+def camera_calibration(message):
+    if (message.binning_x > 1 or message.binning_y > 1
+            or message.roi.x_offset or message.roi.y_offset
+            or message.roi.width not in (0, message.width)
+            or message.roi.height not in (0, message.height)):
+        raise ValueError('Binned or cropped CameraInfo is unsupported; use full-frame RGB')
+    return Calibration.from_values(
+        message.k, message.d, message.width, message.height, message.distortion_model)
 
 
 class ArucoDetectorNode(Node):
@@ -28,6 +38,7 @@ class ArucoDetectorNode(Node):
             'publish_debug_image': True,
             'publish_tf': False, 'tf_child_prefix': 'aruco_marker_',
             'axis_length': 0.10, 'max_reprojection_error': 3.0,
+            'run_enabled_topic': '',
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value, ParameterDescriptor(read_only=True))
@@ -49,6 +60,11 @@ class ArucoDetectorNode(Node):
         self.bridge = CvBridge()
         self.calibration = None
         self.info_frame = ''
+        self.run_enabled = not self.settings['run_enabled_topic']
+        if self.settings['run_enabled_topic']:
+            self.create_subscription(
+                Bool, self.settings['run_enabled_topic'], self.on_run_enabled,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.detections_pub = self.create_publisher(
             Detection3DArray, self.settings['detections_topic'], 1)
         self.ids_pub = self.create_publisher(Int32MultiArray, self.settings['ids_topic'], 1)
@@ -70,23 +86,22 @@ class ArucoDetectorNode(Node):
     def warn(self, message):
         self.get_logger().warning(message, throttle_duration_sec=5.0)
 
+    def on_run_enabled(self, message):
+        self.run_enabled = message.data
+
     def on_camera_info(self, message):
         # Invalidate the previous calibration on any bad update, rather than
         # accidentally reusing it after a camera mode or calibration change.
         self.calibration = None
         self.info_frame = message.header.frame_id
         try:
-            if (message.binning_x > 1 or message.binning_y > 1
-                    or message.roi.x_offset or message.roi.y_offset
-                    or message.roi.width not in (0, message.width)
-                    or message.roi.height not in (0, message.height)):
-                raise ValueError('Binned or cropped CameraInfo is unsupported; use full-frame RGB')
-            self.calibration = Calibration.from_values(
-                message.k, message.d, message.width, message.height, message.distortion_model)
+            self.calibration = camera_calibration(message)
         except ValueError as error:
             self.warn(str(error))
 
     def on_image(self, message):
+        if not self.run_enabled:
+            return
         calibration = self.calibration
         reason = None
         if calibration is None:

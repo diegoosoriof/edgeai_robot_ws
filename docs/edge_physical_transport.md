@@ -1,4 +1,4 @@
-# M6C — Communication transport and physical readiness
+# Robot communication and hardware readiness
 
 ## Interface decision
 
@@ -82,7 +82,7 @@ To exercise the organizer fixture, start `PYTHONPATH=src/edgeai_rescue .pixi/env
 
 ## Local measurements
 
-The original M6C headless runs used identical robot starts, map, plan, Nav2 configuration and safety settings within each fleet size. Traffic was disabled, and the split runs additionally enabled the organizer odometry fixture. Wall times were measured using the WSL monotonic clock. Telemetry latency covers bridge production to Edge ingestion, including queue and poll time. Command latency covers Edge dispatch to robot bridge receipt. Acknowledgment covers Edge dispatch to its receipt of Nav2 `ACTIVE`. Observation age is the state clock minus the verifier stamp in simulation time.
+The original transport comparison used identical robot starts, map, plan, Nav2 configuration and safety settings within each fleet size. Traffic was disabled, and the split runs enabled the organizer odometry fixture. Wall times use the WSL monotonic clock. Telemetry timing ends at Edge ingestion, command timing at bridge receipt, and acknowledgment timing at Edge's receipt of Nav2 `ACTIVE`. Observation age compares the state clock with the verifier stamp in simulation time.
 
 | Run | Telemetry wall ms, p50 / p95 | Command wall ms, median | Nav2 acknowledgment wall ms, median | Observation age sim ms, p50 / p95 | Mission sim s |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -193,4 +193,4 @@ python -m pytest -q -p no:cacheprovider src/edgeai_rescue/test/test_organizer_di
 
 ## Gate for supervised physical acceptance
 
-Start M7A after the interface owners confirm the contracts above and authorize a test allocation. First verify the approved runtime, robot identity and fresh shared-map telemetry while stationary. Confirm command ownership and demonstrate the approved stop and physical standstill procedures before sending a supervised navigation goal. Verify goal correlation, cancellation, watchdog stop, and fresh authorization with one robot before expanding to two and four.
+Start supervised hardware testing after the interface owners confirm the contracts and allocate the robots. Verify the approved runtime, robot identity and fresh shared-map telemetry while stationary. Confirm command ownership and demonstrate the approved stop procedure before sending a supervised navigation goal. Check goal correlation, cancellation, watchdog stop and rearming with one robot before expanding to two and four.

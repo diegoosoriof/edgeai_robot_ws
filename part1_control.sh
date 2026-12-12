@@ -2,53 +2,80 @@
 set -euo pipefail
 WS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$WS_DIR"
+export EDGEAI_RUNTIME=simulation
+if [[ "${1:-}" == --hardware ]]; then
+    EDGEAI_RUNTIME=hardware
+    shift
+fi
 source "$WS_DIR/setup_workspace.bash"
 export ROS_LOG_DIR="$WS_DIR/log/part1"
+
+trigger() {
+    local response
+    response="$(timeout 15 ros2 service call "$1" std_srvs/srv/Trigger '{}')" || return
+    printf '%s\n' "$response"
+    [[ "$response" == *"success=True"* ]]
+}
+
 case "${1:-}" in
   start)
-    echo 'Waiting for simulated robot odometry/TF...'
-    timeout 120 ros2 topic echo /tf --once >/dev/null
-    ros2 lifecycle set /robot1/slam_toolbox configure
-    ros2 lifecycle set /robot1/slam_toolbox activate
+    if [[ "$EDGEAI_RUNTIME" == hardware ]]; then
+      trigger /part1/preflight
+    else
+      echo 'Waiting for simulated robot odometry/TF...'
+      timeout 120 ros2 topic echo /tf tf2_msgs/msg/TFMessage --once >/dev/null
+    fi
+    state="$(timeout 15 ros2 lifecycle get /robot1/slam_toolbox)"
+    if [[ "$state" == unconfigured* ]]; then
+      timeout 15 ros2 lifecycle set /robot1/slam_toolbox configure
+      state="$(timeout 15 ros2 lifecycle get /robot1/slam_toolbox)"
+    fi
+    if [[ "$state" == inactive* ]]; then
+      timeout 15 ros2 lifecycle set /robot1/slam_toolbox activate
+    elif [[ "$state" != active* ]]; then
+      printf 'Unexpected SLAM lifecycle state: %s\n' "$state" >&2
+      exit 1
+    fi
     echo 'Starting Nav2 on the new live map...'
-    ros2 service call /lifecycle_manager_navigation/manage_nodes \
-      nav2_msgs/srv/ManageLifecycleNodes '{command: 0}'
-    ros2 service call /part1/start std_srvs/srv/Trigger '{}'
+    if ! trigger /lifecycle_manager_navigation/is_active; then
+      navigation="$(timeout 45 ros2 service call /lifecycle_manager_navigation/manage_nodes \
+        nav2_msgs/srv/ManageLifecycleNodes '{command: 0}')"
+      printf '%s\n' "$navigation"
+      if [[ "$navigation" != *"success=True"* ]]; then
+        echo 'Nav2 failed to activate. Stage 1 has not started.' >&2
+        exit 1
+      fi
+    fi
+    trigger /part1/start
     ;;
   save)
-    RUN_DIR="$(cat "${PART1_OUTPUT_ROOT:-runs/part1}/latest_run.txt")"
-    if [[ -z "$RUN_DIR" || ! -d "$RUN_DIR" ]]; then
+    latest_run="${PART1_OUTPUT_ROOT:-runs/part1}/latest_run.txt"
+    if [[ ! -r "$latest_run" ]] || ! run_dir="$(< "$latest_run")" || [[ ! -d "$run_dir" ]]; then
       echo 'No current run directory. Start first.' >&2
       exit 1
     fi
-    ros2 run nav2_map_server map_saver_cli -f "$RUN_DIR/map" \
-      --ros-args -p use_sim_time:=true -r map:=/map
-    python - "$RUN_DIR/map.yaml" <<'PY'
-from pathlib import Path
-import sys
-
-import cv2
-import yaml
-
-metadata_path = Path(sys.argv[1])
-image_path = Path(yaml.safe_load(metadata_path.read_text())['image'])
-if not image_path.is_absolute():
-    image_path = metadata_path.parent / image_path
-image = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
-if image is None:
-    raise SystemExit(f'Could not read saved map image: {image_path}')
-output = metadata_path.with_suffix('.png')
-if not cv2.imwrite(str(output), image):
-    raise SystemExit(f'Could not write map PNG: {output}')
-print(f'Map image saved: {output}')
-PY
+    submission="$run_dir/submission"
+    finish="$(timeout 15 ros2 service call /part1/finish std_srvs/srv/Trigger '{}')"
+    printf '%s\n' "$finish"
+    if [[ "$finish" != *"success=True"* || "$finish" != *"$submission"* ]]; then
+      echo 'The Stage 1 recorder did not acknowledge a finish for this run.' >&2
+      exit 1
+    fi
+    if ! timeout 30 bash -c 'until test -d "$1"; do sleep .25; done' stage1 "$submission"; then
+      echo 'Stage 1 has not exported yet. Check for a shared map and verified explorer standstill.' >&2
+      exit 1
+    fi
+    printf 'Stage 1 submission saved in %s\n' "$submission"
     ;;
   status)
-    ros2 lifecycle get /robot1/slam_toolbox
-    ros2 topic echo /part1/summary --once
+    timeout 15 ros2 lifecycle get /robot1/slam_toolbox
+    timeout 10 ros2 topic echo /part1/summary std_msgs/msg/String --qos-durability transient_local --once
+    ;;
+  preflight)
+    trigger /part1/preflight
     ;;
   *)
-    echo "Usage: $0 {start|save|status}" >&2
+    echo "Usage: $0 [--hardware] {preflight|start|save|status}" >&2
     exit 2
     ;;
 esac

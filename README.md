@@ -1,10 +1,11 @@
 # KTH EdgeAI Robot Workspace
 
-One ROS 2 workspace for the KTH EdgeAI midterm: autonomous exploration, SLAM and
-visual target detection in Part 1; autonomous single and cooperative rescue in
-Part 2. Both use the **same arena, target stands and robot URDF**. The two parts
-run independently, as permitted by the task description. Part 2 uses a prepared
-map and does not need the map or detections produced by Part 1.
+ROS 2 workspace for the KTH EdgeAI Robotics Challenge. Part 1 explores,
+maps and detects ArUco targets. Part 2 runs normal and cooperative rescues
+on a prepared map. The two applications run independently; Part 2 does not
+yet plan from the Part 1 export. In simulation they share an arena and robot
+model. See the [competition handover](EDGE_COMPETITION_HANDOVER.md) for what
+is verified and what remains.
 
 The implementation was reviewed against *KTH EdgeAI Robotics Challenge — Midterm
 Check, Task Description*, proposed for November 12, 2026. See the
@@ -18,7 +19,8 @@ ROS 2 Jazzy, Gazebo Harmonic and the dependencies in `pixi.toml`; do not mix the
 commands with a system ROS installation.
 
 ```bash
-git clone --recurse-submodules https://github.com/dongjw-hit/edgeai_robot_ws.git
+git clone --recurse-submodules --branch edge-four-robot-sim \
+  https://github.com/diegoosoriof/edgeai_robot_ws.git
 cd edgeai_robot_ws
 # Also run this after cloning without --recurse-submodules:
 git submodule update --init --recursive
@@ -32,11 +34,11 @@ Run commands below from the workspace root. In each additional Bash terminal:
 source setup_workspace.bash
 ```
 
-All entry scripts use this same setup, local-only Cyclone DDS and ROS domain
-`0` (or your existing `ROS_DOMAIN_ID`). `setup_part2.bash` remains a compatibility
-alias. Each Part 1/2 launch has its own Gazebo partition. Stop one launch before
-starting the other: Gazebo partitioning does not isolate ROS topics on the same
-domain.
+Simulation uses loopback Cyclone DDS and ROS domain `0` unless you set
+`ROS_DOMAIN_ID`. Hardware uses the driver's assigned domain and network
+settings. Each simulator launch has its own Gazebo partition, but launches
+on the same ROS domain still share ROS topics. Stop one before starting another
+on the same domain.
 
 If an older Pixi executable cannot read the lockfile but the environment is
 already installed, build directly with it:
@@ -58,10 +60,10 @@ The authoritative arena resources are in `src/edgeai_robot_description/`:
 | --- | --- |
 | `worlds/rescue_arena.sdf` | Both midterm launches and the prepared-map generator |
 | `models/rescue_target_S1/`, `models/rescue_target_C1/` | Both parts; one copy of each stand |
-| `config/rescue_robots.yaml` | Robot starts in both parts |
+| `config/rescue_robots.yaml`, `config/stage1_robots.yaml` | Gazebo starts for the legacy and four-robot fixtures |
 | `config/rescue_targets.yaml` | Marker IDs/size, detection types and rescue centers/radii/holds |
 | `urdf/edgeai_robot_real.urdf.xacro` | Robot geometry and sensors in both parts |
-| `config/rescue_simulation_dds.xml` | ROS communication for all entry scripts |
+| `config/rescue_simulation_dds.xml` | Loopback DDS for simulation entry scripts |
 
 The arena spans x/y = 0–5 m; +X is east and +Y is north. The start area is
 x = 0–1.4 m, y = 0–1.0 m. Robot1 starts at (0.45, 0.45) and robot2 at
@@ -99,13 +101,151 @@ against the shared world.
 
 ## Part 1: explore, map and detect
 
+### Real robots
+
+Start the existing robot drivers as described in the organizer's
+Robot Deployment Guide.
+Part 1 hardware mode never starts Gazebo, keeps RViz off by default for SSH,
+uses system time, and doesn't start a second set of drivers or publish guessed
+transforms. Rebuild after pulling changes. Run on the designated Edge Node
+if it can discover the drivers over ROS 2 DDS; otherwise use an approved
+host on the robot network and transfer the frozen bundle to Edge.
+
+In the launch and control shells, export the explorer driver's assigned
+`ROS_DOMAIN_ID`, and use the same RMW and network configuration as the drivers.
+Hardware mode does not force loopback; it honors a custom `CYCLONEDDS_URI`.
+Synchronize the hosts' clocks. Before launching, read the live frame names:
+
+```bash
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+ros2 topic echo /odom --once --qos-reliability best_effort
+ros2 topic echo /lidar/scan --field header --once --qos-reliability best_effort
+ros2 topic echo /realsense/color/camera_info --field header --once --qos-reliability best_effort
+ros2 topic echo /realsense/color/image_raw --field header --once --qos-reliability best_effort
+ros2 topic info /cmd_vel -v
+```
+
+Use the odometry header's `frame_id`, a robot base frame connected to that
+odometry frame and to the LiDAR, and the shared RGB image/CameraInfo optical
+frame. The base-to-camera transform must be supplied by the existing drivers
+or the calibrated robot description. Assign the observed values to
+`ODOM_FRAME`, `BASE_FRAME`, and `CAMERA_FRAME` before running:
+
+```bash
+./start_part1.sh --hardware odom_frame:="$ODOM_FRAME" base_frame:="$BASE_FRAME" \
+  camera_frame:="$CAMERA_FRAME"
+```
+
+The default topics are `/lidar/scan`, `/odom`, `/cmd_vel` (unstamped
+`geometry_msgs/msg/Twist`), `/realsense/color/image_raw`, and
+`/realsense/color/camera_info`. Override them with `scan_topic`, `odom_topic`,
+`cmd_vel_topic`, `image_topic`, and `camera_info_topic` if needed. Nav2 sends
+velocity through the smoother and collision monitor, not directly from the
+explorer. Before Start, ensure the navigation stack has command ownership:
+no teleop or Edge command clients should send velocity concurrently. Keep the
+organizer's emergency stop available during physical tests.
+
+For the four-robot run add `robot_count:=4 hardware_fleet_file:=/absolute/path/fleet.yaml`.
+The hardware launch defaults to one robot for bench testing; that output is
+not a competition submission. The fleet file lists only the three parked
+robots, each with its assigned driver domain and measured frame names, for example:
+
+```yaml
+robot2: {domain_id: 5, odom_frame: odom, base_frame: base_link}
+robot3: {domain_id: 3, odom_frame: odom, base_frame: base_link}
+robot4: {domain_id: 2, odom_frame: odom, base_frame: base_link}
+```
+
+Replace these example values with the allocated robot settings; the explorer's
+domain must differ from each parked robot's. Entries can also override
+`odom_topic` and `scan_topic`.
+
+#### Run localization on each robot
+
+The explorer measures its own pose through SLAM. On **each of the three parked
+robots**, use its own driver domain and measured frame names and run:
+
+```bash
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+ros2 launch edgeai_aruco part1_localization.launch.py \
+  odom_frame:="$ODOM_FRAME" base_frame:="$BASE_FRAME"
+```
+
+The launch starts a local scan matcher and AMCL, not navigation or a velocity
+publisher. It defaults to `scan_topic:=/lidar/scan` and expects the live shared
+occupancy grid on `/part1/shared_map`. Hardware Part 1 relays that map into each
+parked domain and copies the robot's pose, scan match, odometry and TF back for
+monitoring and export. The relay never sends motion commands. Each localizer
+uses only its own scan and TF; it can keep localizing against the last received
+map while it is running, even if the relay disconnects. Edge cannot count a
+disconnected robot's pose as fresh.
+
+On each robot, check `/part1_localization/amcl_pose` and
+`/part1_localization/scan_match` once the explorer has surveyed enough of the
+arena. By default the local scan matcher waits for 20 m² of known map.
+An ambiguous match stays unlocalized; parked robots must not move just to get
+a match during Part 1. Restart the parked localizers for a new Part 1 run so
+they don't retain the previous run's map and pose.
+
+For a separate frozen-map localization test, copy the same exported
+`map.yaml` and `map.pgm` to each robot, then add
+`map_yaml:=/absolute/path/map.yaml` to the launch above. This uses a local map
+server and needs neither the relay nor a live explorer. Any robot, including
+the former explorer, can use this mode; stop its SLAM or any other publisher
+of `map → odom` first. Do not start it alongside the live Part 1 explorer.
+The organizer's HTTP odometry feed does not carry the shared map or replace
+these ROS interfaces.
+
+In a second shell on the Part 1 launch host, using the same domain and DDS
+settings:
+
+```bash
+./part1_control.sh --hardware preflight
+# On the official Start signal:
+./part1_control.sh --hardware start
+./part1_control.sh --hardware status
+# At stage end, while the drivers and launch are still running:
+./part1_control.sh --hardware save
+```
+
+Preflight checks for live inputs, TF, matching camera calibration and a Twist
+subscriber. If it reports missing input, check driver startup, domain/DDS
+discovery and the measured frames. A successful preflight does not certify
+physical stopping distances or localization. At stage end, keep all four
+robots in place for Stage 2.
+
+#### Monitor the real test with RViz
+
+On a host with a graphical desktop, add `enable_rviz:=true` to the hardware
+launch command above. If you launch Part 1 over plain SSH, leave RViz off there
+and start it separately on your laptop. Use the explorer's `ROS_DOMAIN_ID`
+and DDS settings on the laptop, which must be able to discover Part 1 over DDS:
+
+```bash
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+rviz2 -d src/edgeai_robot_description/rviz/part1_hardware.rviz
+```
+
+The view shows the live SLAM map, LiDAR, TF frames and saved markers. Enable
+**ArUco Debug Camera** to check detections after Start, or **Explorer RGB** to
+check the feed before Start. Before SLAM publishes `map`, you can temporarily
+set **Fixed Frame** to the measured odometry frame to check LiDAR and TF.
+If you overrode either driver topic, set the corresponding display's **Topic**
+when running the viewer separately. Use RViz for monitoring, not for sending
+manual goals during an autonomous test.
+
+### Simulation
+
 ```bash
 ./start_part1.sh
 ```
 
-This starts one robot, the camera detector, SLAM Toolbox, Nav2, the MRTSP frontier
-explorer, the evidence recorder and RViz. SLAM is initially unconfigured and the
-explorer is paused. In another terminal:
+This starts four robots by default. Robot 1 explores and maps with SLAM Toolbox
+and Nav2. The other three stay parked and use scan-to-map initialization for
+AMCL once enough of the shared map is known. Gazebo reads the poses in the
+spawn file. The parked robots' localizers receive the map and laser scans.
+Set `robots_file:=/absolute/path/starts.yaml` to try different starts. SLAM
+is initially unconfigured and the explorer is paused. In another terminal:
 
 ```bash
 ./part1_control.sh start
@@ -116,34 +256,59 @@ explorer is paused. In another terminal:
 
 `start` activates fresh SLAM and Nav2, then starts recording and releases the
 explorer. Motion goals come from live frontiers; Nav2 camera sweeps follow reached
-frontiers. No saved map, scripted route or supplied target coordinate is used for
-exploration or visual pose estimation. Call Start once per launch. Stop with
+frontiers and run once more when no frontiers remain. No saved map, scripted
+route or supplied target coordinate is used for exploration or visual pose
+estimation. Call Start once per launch. Stop with
 Ctrl+C and relaunch for a fresh run; old output directories are never loaded.
-The saved-marker registry is also gated by Start and ignores pre-start detections.
+The ArUco detector and map-frame marker registry are also gated by Start.
 
 RViz uses **Fixed Frame: `map`**. The map comes from `/map`. Enable
 **Robot 1 ArUco Debug** for annotated camera images. **Robot 1 Saved Markers**
 shows green panels with black ID labels that remain visible after leaving view.
 For a manual display, add **MarkerArray** on
 `/robot1/aruco/known_markers_visualization`, with **Reliable / Transient Local**.
-Remembered positions are in `robot1/odom` and transformed into the live map by
-RViz; they are estimates affected by odometry and SLAM.
+The registry transforms each detection to `map` at its image timestamp. The
+recorder retains one position per detected marker from the
+[Stage 1 catalog](src/edgeai_aruco/config/stage1_targets.yaml).
+
+### Evidence and Edge handoff
 
 Evidence goes to `runs/part1/<UTC timestamp>_<id>/`:
 
 - `detections.jsonl`: every recorded successful target detection, ID, type, image
   timestamp and visually estimated camera-relative position in metres.
-- `images/S1_*.png`, `images/C1_*.png`: annotated detection evidence.
-- `timing_summary.json`: run timing and per-target counts/first/last observations.
-- `map.yaml`, `map.pgm`: written by the Save command for ROS map loading.
-- `map.png`: a lossless image copy of the saved map, written by the same command
-  for viewing or sharing.
+- `images/`: annotated detection evidence.
+- `timing_summary.json`: run timing, target observations and robot pose status.
+- `submission/`: the frozen Stage 1 bundle with `map.pgm`, `map.yaml`,
+  `targets.csv` and `robots.csv`. Save stops exploration and waits for measured
+  standstill before publishing the bundle. Repeating Save returns the same
+  snapshot. Robots without a valid pose have a status and blank pose fields.
+
+Place the unmodified `submission/` directory on the designated Edge Node and
+validate it there. The command below assumes Part 1 ran on Edge; otherwise
+pass the directory you transferred:
+
+```bash
+run_dir=$(cat runs/part1/latest_run.txt)
+PYTHONPATH=src/edgeai_rescue python -m edgeai_rescue.stage1_handoff \
+  "$run_dir/submission" --require-ready
+```
+
+The SLAM map is the shared frame used by the robots and targets. For the
+competition submission, include the confirmed transform to the organizer's
+frame by setting `organizer_frame` and
+`map_to_organizer:='[x, y, yaw]'` at launch. The transform describes the
+Stage 1 map origin in the organizer's frame and uses meters and radians.
+The prepared-map Part 2 simulator also supports unknown starts for
+localization testing. Set `localization.initialization: global` in the
+mission YAML passed to `start_part2.sh`.
 
 `runs/part1/latest_run.txt` points to the current run. To relocate output, launch
 with `output_root:=/absolute/path` and use the same `PART1_OUTPUT_ROOT` for the
 control script. Live evidence is also available on `/part1/target`,
-`/part1/summary` and `/robot1/aruco/detections`. Visual observations use
-`robot1/camera_optical_frame`: x right, y down, z forward.
+`/part1/summary` and `/robot1/aruco/detections`. Raw visual observations use
+the configured optical frame (x right, y down, z forward). Exported target
+positions are the marker centers projected onto the map plane.
 
 ## Part 2: autonomous rescue
 
