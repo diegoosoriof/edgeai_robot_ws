@@ -185,13 +185,8 @@ the acceptance run was stopped before either rescue completed.
 #### Four robots in independent ROS domains
 
 Run the commands from the workspace root. Stop the shared-domain demo first so
-the loopback bridge ports are available. Rebuild once with the existing
-environment to expose the `simulation_monitor` ROS executable.
-
-```bash
-source ./setup_workspace.bash
-colcon build --symlink-install --packages-select edgeai_rescue
-```
+the loopback bridge ports are available. Build the rescue packages first.
+[Build command](#traffic-reservations-in-gazebo)
 
 1. Start one Gazebo server and four ROS robot stacks with the domain IDs and
    bridge ports from the fleet profile. The Edge client reads the same robot
@@ -235,6 +230,39 @@ velocity topics and arming services stay in their respective robot domains.
 If enabled, RViz displays the first robot's domain. For a smaller test fleet,
 disable entries in a copy of the profile, match `num_robots` to the enabled
 count and choose a feasible plan. The one-robot arm service is `/rescue/start`.
+
+#### Traffic reservations in Gazebo
+
+Build the behavior-tree plugin and rescue package in the existing workspace.
+
+```bash
+source ./setup_workspace.bash
+colcon build --symlink-install --packages-select edgeai_traffic_bt edgeai_rescue
+```
+
+For standalone Edge, follow either four-robot demo above and add
+`enable_traffic:=true` to the launch command. Use the same mission file on
+the launch and Edge client. For the close-start traffic fixture, use
+`config/traffic_row_mission.yaml` and pass `config/traffic_row_plan.yaml` to the
+Edge client. Leave `depart_after_rescue` unset for reserved runs. The separate
+Nav2 BackUp action bypasses the reservation tree and is disabled in this mode.
+Run the client and bridges from the same build. Both use simulation wire v3.
+Arm each bridge once its local navigation and the fleet traffic status are ready.
+
+The shared-domain launch starts one traffic node. The four-domain launch
+uses the simulation monitor's per-domain contexts to collect paths, odometry,
+and costmaps and send each permission to the owning robot. In both launches
+the Edge process submits map-frame goals, and each robot's Nav2 behavior tree
+waits for its route permit before driving. Inspect `/rescue/traffic` or enable
+the traffic reservation rectangles in RViz. The run directory contains
+`traffic_events.jsonl` with route IDs, decisions, ranks, and blockers.
+
+Run the polished standard S1 → C1 plan directly through ROS with
+`./start_part2.sh mission_mode:=fleet`. This defaults to four robots in the
+close-start layout with traffic enabled and runs the prepared plan through
+the ROS task executor.
+Set `autostart_mission:=false` to start it using the ROS `/rescue/start`
+service. Traffic can also be enabled explicitly for `mission_mode:=llm`.
 
 ### Local organizer-protocol diagnostics
 
@@ -352,8 +380,6 @@ pixi run colcon build --symlink-install
 python -m pytest -q src/edgeai_rescue/test
 ```
 
-Tests check the FSM, continuous holds, shared configuration, map consistency,
-collision-free starts and separated in-radius rescue goals. A full autonomous
-Gazebo mission and collision evidence still need demonstration; no automated full
-Part 2 simulation test is currently included. See the
-[requirements review](../../docs/midterm_requirements_review.md).
+The package tests cover mission logic, continuous holds, and map and configuration
+consistency. The [competition handover](../../EDGE_COMPETITION_HANDOVER.md) records
+the Gazebo results and remaining validation.

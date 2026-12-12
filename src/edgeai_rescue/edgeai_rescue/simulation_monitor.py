@@ -11,11 +11,12 @@ from rclpy.parameter import Parameter
 from std_msgs.msg import String
 
 from .ros_support import LATCHED, PoseMonitor
+from .traffic_node import Traffic
 from .verifier_node import VerifierNode
 
 
 def monitor_fleet(cleanup):
-    monitors, executors, followers = [], [], []
+    monitors, executors, robot_nodes = [], [], {}
 
     def snapshot():
         return {robot: pose for monitor in monitors for robot, pose in monitor.snapshot().items()}
@@ -48,13 +49,22 @@ def monitor_fleet(cleanup):
                                              Parameter('control_offset_x', value=control_offset)])
             cleanup.callback(node.destroy_node)
             add_executor(node)
-            followers.append(node)
+        robot_nodes[robot] = node
         monitors.append(PoseMonitor(node, {**verifier.config, 'robots': {robot: start}}))
 
+    traffic_enabled = verifier.declare_parameter('enable_traffic', False).value
+    if traffic_enabled:
+        traffic = Traffic(verifier, verifier.config, robot_nodes)
+        cleanup.callback(traffic.evidence.close)
+
+    followers = [node for node in robot_nodes.values() if node is not verifier]
     # Topic forwarding is one-way from the verifier/leader. Each peer node makes
     # its own motion lock and obstacle cloud from the same timestamped snapshot.
     if followers:
-        for topic in ('/rescue/verification', '/rescue/progress'):
+        topics = ['/rescue/verification', '/rescue/progress']
+        if traffic_enabled:
+            topics.append('/rescue/traffic')
+        for topic in topics:
             outputs = [node.create_publisher(String, topic, LATCHED) for node in followers]
 
             def forward(message, publishers=outputs):

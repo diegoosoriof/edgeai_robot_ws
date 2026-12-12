@@ -1,0 +1,11 @@
+# Development plan for traffic_row_mission.yaml.
+stationarity:
+  max_age: 0.25
+  max_linear_speed: 0.01
+  max_angular_speed: 0.02
+tasks:
+  - id: normal
+    target: S1
+  - id: cooperative
+    target: C1
+    depends_on: [normal]

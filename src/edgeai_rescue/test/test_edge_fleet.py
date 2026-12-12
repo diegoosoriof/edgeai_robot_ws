@@ -135,7 +135,7 @@ def bridges(robots, starts, revision, fault=None):
                                         positions[robot] = body['pose']
                                     action = {'id': body['id'], 'uuid': f'{robot}-{body["id"]}',
                                               'status': 'ACTIVE' if is_active else 'SUCCEEDED',
-                                              'distance_remaining': .1 if is_active else 0.}
+                                              'distance_remaining': .1 if is_active else 0., 'traffic_waiting': False}
                                 stamp = clock
                                 if target_fault and fault == 'stale':
                                     stamp = reported_at[robot]

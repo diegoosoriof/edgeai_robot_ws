@@ -74,8 +74,9 @@ class GazeboBridgeNode(GazeboRosNode):
         progress = self.lease.progress if self.lease else None
         if (self.fault is not None or self.armed or self.adapter.in_flight or progress is None
                 or not self.lease.alive(time.monotonic()) or not 0. <= now - progress['clock'] <= self.max_gap
+                or (self.traffic_enabled and not self.adapter.navigation.traffic_fresh(progress['run_id'], now))
                 or not self.observation_health(self.adapter.observe(now).get(self.robot), now)):
-            response.message = 'Require a fresh unarmed session, healthy localization and retired prior goal'
+            response.message = 'Require a fresh unarmed session, healthy localization, traffic readiness and retired prior goal'
             return response
         self.armed = True
         self.record('armed', session=self.run_id)
@@ -117,6 +118,7 @@ class GazeboBridgeNode(GazeboRosNode):
         elif kind == 'progress':
             progress = unpack_progress(data)
             if (self.lease.progress is not None and progress['run_id'] != self.lease.progress['run_id']
+                    or not set(progress['moving_robots']) <= self.config['robots'].keys()
                     or any(target not in self.config['targets'] or not set(robots) <= self.config['robots'].keys()
                            for target, robots in progress['active'].items())):
                 raise LinkError('Wrong mission run or active rescue assignment')
@@ -126,6 +128,8 @@ class GazeboBridgeNode(GazeboRosNode):
         elif kind in ('goal', 'backup'):
             frame = self.config['map_frame']
             if kind == 'backup':
+                if self.traffic_enabled:
+                    raise LinkError('Direct BackUp bypasses fleet path reservations')
                 distance = self.config.get('executor', {}).get('departure_distance', .4)
                 goal = unpack_backup(data, self.robot, frame, distance)
             else:
@@ -159,9 +163,11 @@ class GazeboBridgeNode(GazeboRosNode):
         action = None
         if self.adapter.job is not None and self.action_session == self.run_id:
             job = self.adapter.job
+            waiting = self.traffic_enabled and self.lease.progress is not None and self.robot in (
+                self.adapter.navigation.traffic_waits(self.lease.progress['run_id'], now))
             action = {'id': self.adapter.goal.id, 'status': job.status,
                       'uuid': bytes(job.handle.goal_id.uuid).hex() if job.handle else None,
-                      'distance_remaining': self.adapter.distance_remaining}
+                      'distance_remaining': self.adapter.distance_remaining, 'traffic_waiting': waiting}
         seq = self.link.send('state', clock=now, armed=self.armed, fault=self.fault,
                              observation=pack_observation(observation), action=action)
         self.lease.states.append((seq, wall))
@@ -185,6 +191,10 @@ class GazeboBridgeNode(GazeboRosNode):
                     self.handle_frame(kind, data, now, wall)
                 if self.armed and not healthy:
                     self.stop_mission(f'Missing, stale or invalid robot state: {self.robot}')
+                progress = self.lease.progress
+                if (self.armed and self.traffic_enabled
+                        and not self.adapter.navigation.traffic_fresh(progress['run_id'], now)):
+                    self.stop_mission(f'Missing or stale traffic arbiter: {self.robot}')
                 # The disarmed handshake sends only HELLO until the peer replies.
                 if self.link.received:
                     self.send_state(now, wall, observation)
@@ -192,7 +202,7 @@ class GazeboBridgeNode(GazeboRosNode):
             self.disconnect(str(error))
 
         progress = self.lease.progress if self.lease else None
-        allow = bool(self.armed and healthy and progress and progress['moving']
+        allow = bool(self.armed and healthy and progress and self.robot in progress['moving_robots']
                      and 0. <= now - progress['clock'] <= self.max_gap)
         if allow and self.adapter.pending is not None and not self.adapter.in_flight:
             self.action_session = self.run_id
@@ -205,7 +215,7 @@ class GazeboBridgeNode(GazeboRosNode):
             self.publish_ros_progress({'time': progress['clock'] if progress else 0.,
                                        'run_id': progress['run_id'] if progress else self.run_id,
                                        'state': state, 'localized': {self.robot: healthy}, 'motion_locked': locked,
-                                       'moving_robots': [] if locked else [self.robot]}, active)
+                                       'moving_robots': progress['moving_robots'] if self.armed and progress else []}, active)
         self.record_observation(state, observation, healthy, locked)
 
     def destroy_node(self):

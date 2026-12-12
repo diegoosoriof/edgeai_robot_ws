@@ -98,7 +98,7 @@ class NetworkRobotAdapter:
     def progress(self, mission, run_id):
         state = mission.state.name if mission else 'WAITING_FOR_PLAN'
         self.link.send('progress', seen=self.last_state_seq, clock=self.clock, state=state,
-                       moving=bool(mission and self.link.robot in mission.moving_robots),
+                       moving_robots=sorted(mission.moving_robots) if mission else [],
                        active=mission.active if mission else {}, run_id=run_id)
 
 

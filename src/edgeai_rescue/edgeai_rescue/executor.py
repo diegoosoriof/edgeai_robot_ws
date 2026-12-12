@@ -51,6 +51,7 @@ class RobotState(Enum):
     DEPARTING = auto()
     TO_STAGING = auto()
     STAGED = auto()
+    WAITING_FOR_SLOT = auto()
     TO_SLOT = auto()
     IN_SLOT = auto()
     DISABLED = auto()
@@ -64,7 +65,8 @@ NAV_FAILURES = ('FAILED', 'CANCELED', 'REJECTED')
 DEFAULTS = {
     'time_budget': 0., 'ready_timeout': 90., 'navigation_timeout': 150., 'position_timeout': 6.,
     'hold_grace': 20., 'departure_timeout': 20.,
-    'departure_distance': .4, 'max_task_attempts': 3, 'max_robot_failures': 3, 'planning_time': 1.,
+    'departure_distance': .4, 'retry_wait': 0., 'max_task_attempts': 3,
+    'max_robot_failures': 3, 'planning_time': 1.,
 }
 MODEL_DEFAULTS = {'staging_margin': .3, 'nominal_speed': .25, 'leg_overhead': 4.}
 
@@ -103,6 +105,7 @@ class ExecutorInputs:
     poses: dict = field(default_factory=dict)         # robot -> (x, y, yaw)
     navigation: dict = field(default_factory=dict)    # robot -> status of its latest Nav2 job
     verification: dict = field(default_factory=dict)  # target -> verifier check
+    traffic_waits: set = field(default_factory=set)   # robots held on their current navigation goals
 
 
 @dataclass
@@ -116,6 +119,8 @@ class TaskRecord:
     state: TaskState = TaskState.PENDING
     robots: dict = field(default_factory=dict)        # committed robot -> slot index
     attempts: int = 0
+    retry_at: float = 0.
+    failed_legs: dict = field(default_factory=dict)
     reason: str = ''
     dispatched_at: float = None
     activated_at: float = None
@@ -151,6 +156,9 @@ class MissionExecutor:
         for key in ('max_task_attempts', 'max_robot_failures'):
             if type(self.settings[key]) is not int or self.settings[key] < 1:
                 raise ValueError(f'{key} must be a positive integer')
+        retry_wait = self.settings['retry_wait']
+        if type(retry_wait) not in (int, float) or not math.isfinite(retry_wait) or retry_wait < 0.:
+            raise ValueError('retry_wait must be finite and nonnegative')
         self.geometry, self.travel = geometry, travel
         self.start_poses = dict(start_poses or {})
         self.robots = {name: RobotRecord(name) for name in robots}
@@ -251,6 +259,11 @@ class MissionExecutor:
 
     # ------------------------------------------------------------------ main loop
     def step(self, now, inputs):
+        waited = max(0., now-self.inputs_time)
+        for name in inputs.traffic_waits & self.inputs.traffic_waits & self.robots.keys():
+            robot = self.robots[name]
+            if robot.state in (RobotState.TO_STAGING, RobotState.TO_SLOT):
+                robot.since += waited
         self.effects, self.inputs, self.inputs_time = [], inputs, now
         if self.terminal:
             return self.effects
@@ -297,6 +310,11 @@ class MissionExecutor:
                     robot.since = now
                     self.emit('arrived', robot.name, robot.state.name, robot.task)
                 elif status in NAV_FAILURES or now-robot.since >= timeout:
+                    if robot.state == RobotState.TO_STAGING:
+                        self.emit('cancel', robot.name)
+                        robot.state, robot.since = RobotState.WAITING_FOR_SLOT, now
+                        self.emit('note', robot.name, 'Staging approach unavailable; keep assignment for final slot')
+                        continue
                     outcome = status if status in NAV_FAILURES else 'timed out'
                     self.robot_failed(robot, now, f'{robot.name} navigation {outcome} '
                                                   f'toward {self.tasks[robot.task].target}')
@@ -304,13 +322,14 @@ class MissionExecutor:
     def start_released_tasks(self, now):
         """Prerequisites done: activate the rescue and move waiting robots into their slots."""
         for task in self.tasks.values():
-            if task.state != TaskState.DISPATCHED or not self.done(task):
+            if task.state == TaskState.DISPATCHED and self.done(task):
+                task.activated_at = now
+                self.set_task(task, TaskState.ACTIVE, now, 'prerequisites completed')
+            if task.state != TaskState.ACTIVE:
                 continue
-            task.activated_at = now
-            self.set_task(task, TaskState.ACTIVE, now, 'prerequisites completed')
             for name, slot in task.robots.items():
                 robot = self.robots[name]
-                if robot.task == task.id and robot.state in (RobotState.TO_STAGING, RobotState.STAGED):
+                if robot.task == task.id and robot.state in (RobotState.STAGED, RobotState.WAITING_FOR_SLOT):
                     self.navigate(robot, self.geometry[task.target]['slots'][slot],
                                   f'{task.id}:slot{slot}', RobotState.TO_SLOT, now)
 
@@ -377,6 +396,8 @@ class MissionExecutor:
             if not robot.queue:
                 continue
             task = self.tasks[robot.queue[0]]
+            if now < task.retry_at:
+                continue
             assignment = planned.get(task.id)
             if task.id in blocked_staging:
                 continue
@@ -449,6 +470,8 @@ class MissionExecutor:
 
     def robot_failed(self, robot, now, reason):
         task = self.tasks[robot.task]
+        leg = (robot.name, robot.slot)
+        task.failed_legs[leg] = task.failed_legs.get(leg, 0) + 1
         robot.failures += 1
         task.attempts += 1
         self.emit('cancel', robot.name)
@@ -463,6 +486,7 @@ class MissionExecutor:
             # Release every robot of the task; the next allocation may pick others.
             self.release(task, now, depart=False)
             task.robots, task.dispatched_at, task.activated_at = {}, None, None
+            task.retry_at = now + self.settings['retry_wait']
             self.set_task(task, TaskState.PENDING, now, f'retry after: {reason}')
         self.replan(now, reason)
 
@@ -487,7 +511,7 @@ class MissionExecutor:
                 held = self.inputs.verification.get(task.target, {}).get('held_seconds') or 0.
                 hold = max(0., hold-held)
             spec = TaskSpec(task.id, task.target, task.kind, geometry['slots'], geometry['staging'],
-                            hold, list(task.depends_on), task.priority)
+                            hold, list(task.depends_on), task.priority, task.failed_legs)
             fixed_assignment = task.robots if task.state in COMMITTED else None
             if next(slot_assignments(spec, poses, self.travel, fixed_assignment), None) is None:
                 detail = (f'only {len(usable)} usable robot(s)' if len(usable) < spec.robots_needed

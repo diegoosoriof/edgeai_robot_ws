@@ -134,9 +134,11 @@ class GazeboRosNode(Node):
         self.declare_parameter('footprint', [-.23, -.17, .20, -.17, .20, .17, -.23, .17])
         self.declare_parameter('control_offset_x', 0.)
         self.declare_parameter('evidence_dir', 'rescue_evidence')
+        self.traffic_enabled = self.declare_parameter('enable_traffic', False).value
         self.footprint = np.asarray(self.get_parameter('footprint').value).reshape(-1, 2).tolist()
         robot_config = {**self.config, 'robots': {self.robot: self.config['robots'][self.robot]}}
-        navigation = Navigation(self, robot_config, self.footprint, self.get_parameter('control_offset_x').value)
+        navigation = Navigation(self, robot_config, self.footprint, self.get_parameter('control_offset_x').value,
+                                traffic=self.traffic_enabled)
         self.adapter = GazeboRobotAdapter(self.robot, self.config['map_frame'], navigation, self.record)
         if len(self.config['robots']) > 1:
             evidence_file = f'{self.robot}_{evidence_file}'

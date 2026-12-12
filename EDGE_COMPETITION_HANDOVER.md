@@ -1,6 +1,6 @@
 # Edge Node — competition handover and coding-agent instructions
 
-**Checkpoint** 12 December 2026 | Branch `edge-four-robot-sim`
+**Checkpoint** 12 December 2026 | Branch `edge-four-robot-sim` with the polished Part 2 traffic integration
 
 **Purpose** Build on the verified four-robot local simulation and work toward a competition-compatible Edge system. Prioritize communication and safe execution.
 
@@ -69,6 +69,7 @@ The independent-domain launch reuses the same coordinator and robot bridge proto
 | `edgeai_rescue/organizer_diagnostics.py` | Local emulator for documented PING/STOP and synthetic odometry; no navigation interface |
 | `edgeai_rescue/gazebo_bridge.py` | Per-robot network bridge, start authorization, monotonic communication lease, cancellation, disarmed reconnect |
 | `edgeai_rescue/simulation_monitor.py` | Runs the existing pose monitors across local ROS contexts and shares fleet verification and progress |
+| `edgeai_rescue/traffic.py`, `traffic_node.py` | Central route arbitration, odometry standstill and costmap checks for priority changes, plus traffic evidence and RViz markers |
 | `edgeai_rescue/peer_node.py`, `edgeai_rescue/verifier_node.py` | Reuse fleet verification and peer safety logic, with each isolated robot publishing peer obstacles and locks in its own domain |
 | `edgeai_rescue/gazebo_edge.py` | ROS adapter, Nav2 action jobs/feedback, localization and measured odometry, same-process demo support |
 | `edgeai_rescue/edge_demo.py` | Deterministic mock adapters and fixture loader; no ROS |
@@ -80,6 +81,8 @@ The independent-domain launch reuses the same coordinator and robot bridge proto
 | `config/edge_fleet_isolated.yaml` | Four-robot loopback TCP profile with separate simulation domains 88–91 |
 | `config/edge_fleet_demo.yaml` | Development mission, stationarity limits and arena-specific staging; NOT a complete fleet registry |
 | `config/edge_four_demo_mission.yaml`, `config/edge_four_demo_plan.yaml` | Four-robot acceptance starts and independent S1/C1 tasks |
+| `config/traffic_row_mission.yaml`, `config/traffic_row_plan.yaml` | Close-start traffic acceptance fixture with C1 dependent on S1 |
+| `config/nav2_traffic.yaml`, `config/reserved_navigation.xml`, `../edgeai_traffic_bt/` | Opt-in planner and controller tuning, behavior tree, and compiled Nav2 route gate |
 | `config/edge_footprint.yaml` | Simulation footprint, not physically calibrated |
 | `test/test_edge_coordinator.py`, `test_edge_network.py`, `test_gazebo_edge.py`, `test_instruction_interpreter.py` | New tests; also preserve existing tests |
 
@@ -140,7 +143,7 @@ Implemented and regression-tested locally. Configurable one-to-four robot simula
 
 ### M6B — Independent ROS domains in simulation
 
-The opt-in `fleet_profile` launch uses one Gazebo server and partition, with a copy of the map and clock in each robot domain. Each robot retains its own Nav2, AMCL, Gazebo bridges, motion locks, operator services and Edge TCP session. The first enabled robot hosts the verifier and mission progress publisher. The simulation monitor gives each robot's existing `PoseMonitor` a local ROS context for its scan, TF and AMCL. The verifier combines those observations into one timestamped snapshot. Only `/rescue/verification` and `/rescue/progress` cross domains. Each `PeerNode` consumes fleet data and publishes obstacles and safety locks for its robot in that robot's domain. The Edge process and its protocol remain ROS-independent. Optional RViz shows the first enabled robot's domain.
+The opt-in `fleet_profile` launch uses one Gazebo server and partition, with a copy of the map and clock in each robot domain. Each robot retains its own Nav2, AMCL, Gazebo bridges, motion locks, operator services and Edge TCP session. The first enabled robot hosts the verifier and mission progress publisher. The simulation monitor gives each robot's existing `PoseMonitor` a local ROS context for its scan, TF and AMCL. The verifier combines those observations into one timestamped snapshot. The baseline relays `/rescue/verification` and `/rescue/progress`. With traffic enabled, the monitor also routes traffic inputs, grants and status across its local contexts. Each `PeerNode` consumes fleet data and publishes obstacles and safety locks for its robot in that robot's domain. The Edge process and its protocol remain ROS-independent. Optional RViz shows the first enabled robot's domain and the fleet traffic overlay.
 
 | Headless Gazebo test | Result | Measured stationary hold |
 | --- | --- | --- |
@@ -154,11 +157,37 @@ All four bridges used the same map revision. The four-domain probe checked all 1
 
 The monitor remains a shared dependency for verification. A relay outage makes the fleet stop and requires a fresh session and operator authorization. The existing peer-obstacle, collision, stationarity and localization checks remain in use. The Gazebo tests use the opt-in prepared arena fixture. Physical communications, safety validation and competition workflows remain open.
 
+### Polished traffic integration in simulation
+
+- Launch `mission_mode:=edge_bridge enable_traffic:=true` for the standalone Edge flow. Edge dispatches the same goal/cancel/stop operations. In each robot's Nav2 stack, `ReservedNavigation` publishes the planned route and waits for a permit matching that route ID. A traffic wait halts `FollowPath` and keeps the original navigation action active.
+- The shared-domain launch uses one traffic process. With separate domains, the simulation monitor collects paths, costmaps and odometry in each robot's local context and runs one arbiter over the fleet. Only that robot's context publishes its permission, traffic lock and standstill. Robot action, velocity and operator service endpoints stay local.
+- Simulation wire v3 carries fleet-wide movement intent and a traffic-wait flag correlated to the current navigation action. A fresh wait pauses the leg timer. The mission deadline and the verified continuous rescue holds continue independently. The bridge disarms and cancels its action if the arbiter status expires. Traffic-enabled development runs leave direct BackUp departures off.
+- `mission_mode:=fleet` runs the polished standard S1 → C1 demo directly through ROS. It defaults to the close-start four-robot fixture and enables traffic. `edge_bridge` assigns mission execution to the standalone Edge client.
+
+Initial validation covered the C++ reservation gate and seven Gazebo cases, including controlled shutdown.
+
+| Standalone Edge test with traffic | Elapsed simulation time | Measured continuous holds |
+|---|---:|---|
+| Spaced starts, shared domain | 14.853 s | S1 10.016 s, C1 10.005 s |
+| Spaced starts, four domains | 15.197 s | S1 10.041 s, C1 10.031 s |
+| Close start row, shared domain | 45.996 s | S1 10.008 s, C1 10.018 s |
+| Close start row, four domains | 44.867 s | S1 10.032 s, C1 10.038 s |
+
+Both close-start runs showed non-lead robots yielding and resuming the same routes. The Edge link reported the waits while the corresponding goals were active. The four-domain tests checked all directed robot pairs for namespace isolation. In both fault tests, suspending the arbiter during motion triggered the stale-traffic stop, canceled active goals, and left all four robots locked with measured odometry below the stationary limits.
+
+The ROS-only `fleet` launch completed S1 followed by C1 in 49.461 simulation seconds. Its ROS verifier recorded continuous in-radius holds of 10.039 s for S1 and 10.007 s for C1. The standalone Edge rows above use the separate verifier with measured velocity inputs.
+
+Before a traffic priority swap, the arbiter checks the robots' remaining routes beyond their immediate reservations. A trailing robot waits when both routes follow the same directed stretch through a bend. Crossing and body-blocking handoffs require measured standstill and costmap clearance.
+
+After the priority fix, both close-start Gazebo reruns completed S1 and C1 with measured stationary holds. The cleanup retained the original 194 regressions and reproduced the same Nav2 parameters and arbitration decisions across 928 replay ticks. Both post-cleanup Gazebo missions completed S1 and C1. The isolated run left one Gazebo process that required a separate shutdown signal.
+
 ### M6C — Physical transport compatibility (investigate in parallel from day one)
 
 Resolve authorized access to Edge ports, full command protocol, receiver data access, global pose/goal feedback source, permission for team-owned endpoint/agent, Nav2 availability, command arbitration and robot deployment method. Compare organizer and current adapters field by field. Implement only confirmed interfaces. Physical adapter must preserve stale-data checks, goal IDs, cancellation, local lease and explicit rearm. Prepare isolated Edge runtime and team package manifest, not a new ROS installation. This is a gate for real motion, not a reason to block local M6A/B.
 
 Get the approved read interface for timestamped global pose and health first. The existing `/odom` uplink describes robot-local odometry. Confirm who supplies shared-map localization and map revision. Get the authorized method for map-frame goals, goal IDs, feedback and cancellation, and confirm the single owner of motion commands and the local watchdog. Documented PING/STOP covers identity and stop. Keep follow-up work local until the organizer and user authorize physical integration.
+
+For traffic on hardware, confirm how the approved endpoint will exchange robot paths and return expiring grants to each local Nav2 stack. Confirm an approved build and install path for the compiled `edgeai_traffic_bt` library and its ROS dependencies. The demonstrated Python-package deployment alone leaves that packaging question open.
 
 ### M7A — Supervised physical acceptance
 
@@ -185,7 +214,7 @@ Configurable start/deadline/stop/freeze, retain state across stages, export requ
 
 | Test | Minimum passing evidence |
 |---|---|
-| Existing regression | 194 passed after M6B, including the shared-domain and isolated launch configurations |
+| Existing regression | 194 passed after the traffic cleanup. The replay matched the pre-cleanup decisions, ranks, and reservations |
 | Fleet config | 1/2/3/4 arbitrary IDs; duplicates and invalid endpoint/domain profiles rejected before dispatch |
 | Four connections | All independently identified, fresh observations, no cross-routing; wrong identity fails closed |
 | Domain isolation | Passed locally with four ROS graphs, all 12 directed cross-robot pairs checked, and only the intended robot's control endpoints visible in each graph |
@@ -216,6 +245,8 @@ PYTHONPATH=src/edgeai_rescue:src/edgeai_aruco PYTHONDONTWRITEBYTECODE=1 OPENBLAS
 Use the [four-robot Gazebo demo](src/edgeai_rescue/README.md#four-robot-gazebo-demo) for the verified shared-domain launch, coordinator and arming commands. For the historical two-robot run, set `ROS_DOMAIN_ID=86` and run `./start_part2.sh mission_mode:=edge_bridge num_robots:=2 enable_rviz:=true 'gz_args:=-r -s'`.
 
 Use the [independent-domain Gazebo demo](src/edgeai_rescue/README.md#four-robots-in-independent-ros-domains) for the M6B build, launch, coordinator and per-domain arming commands.
+
+Use the [traffic reservation commands](src/edgeai_rescue/README.md#traffic-reservations-in-gazebo) to run the close-start fixture with loopback development endpoints.
 
 Terminal 2 standalone client (no ROS sourcing required):
 
@@ -251,4 +282,4 @@ Terminal 3 source same ROS environment/domain as terminal 1; authorize `/robot1/
 - Safety and regression checks, cleanup verification.
 - Remaining blockers, dependencies and next smallest action.
 
-**Next milestone is M6C.** The highest-risk dependency remains the organizer-approved high-level navigation and global telemetry interface. Actual Edge and robot access remain subject to explicit approval.
+**Next milestone is M6C.** Confirm the organizer-approved interfaces for global telemetry, navigation and expiring grants, then verify the approved packaging and velocity ownership on the actual Edge and robots. The path to competition acceptance also needs automatic Stage 1 input handoff and Stage 2 task generation, live structured Stage 3 updates from the teammate's LLM, and deadline, state-retention and export checks in supervised four-robot runs. Actual Edge and robot access remain subject to explicit approval.

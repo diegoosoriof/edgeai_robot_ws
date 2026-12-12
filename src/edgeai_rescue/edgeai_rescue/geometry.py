@@ -67,20 +67,22 @@ class OccupancyGrid:
     def pose_is_free(self, pose, footprint, padding=0.0):
         if not pose.finite:
             return False
-        polygon = self.grid_points(polygon_at(pose, footprint, padding))
-        lo = np.floor(polygon.min(axis=0)).astype(int)
+        return self.polygon_is_free(polygon_at(pose, footprint, padding))
+
+    def polygon_is_free(self, vertices):
+        polygon = self.grid_points(vertices)
+        # A polygon touching a grid line also touches the cell on its other side.
+        lo = np.ceil(polygon.min(axis=0)).astype(int) - 1
         hi = np.floor(polygon.max(axis=0)).astype(int)
         height, width = self.data.shape
         if np.any(lo < 0) or hi[0] >= width or hi[1] >= height:
             return False
-        for row in range(lo[1], hi[1]+1):
-            for column in range(lo[0], hi[0]+1):
-                value = self.data[row, column]
-                if value == self.unknown or value >= self.blocked_at:
-                    cell = np.array([[column, row], [column+1, row],
-                                     [column+1, row+1], [column, row+1]])
-                    if polygons_overlap(polygon, cell):
-                        return False
+        patch = self.data[lo[1]:hi[1]+1, lo[0]:hi[0]+1]
+        for dy, dx in np.argwhere((patch == self.unknown) | (patch >= self.blocked_at)):
+            x, y = lo[0]+dx, lo[1]+dy
+            cell = np.array([[x, y], [x+1, y], [x+1, y+1], [x, y+1]])
+            if polygons_overlap(polygon, cell):
+                return False
         return True
 
 
@@ -113,10 +115,8 @@ def staging_poses(target, grid=None, footprint=None, margin=.3, padding=.03):
     """Wait poses outside the rescue radius, one per slot, facing the slot.
 
     A robot waits here while its task prerequisites are incomplete, so it never
-    enters the rescue radius early. Each candidate lies on the ray from the
-    target centre through the slot; when that pose collides with the map, the
-    ray is rotated in growing steps around the centre and the clearance is
-    increased. Without a map, the direct pose is returned.
+    enters the rescue radius early. First try an approach along the slot's
+    heading, then look for clear alternatives around the target.
     """
     if target.get('staging'):
         return [list(map(float, pose)) for pose in target['staging']]
@@ -125,7 +125,10 @@ def staging_poses(target, grid=None, footprint=None, margin=.3, padding=.03):
     for slot in target_slots(target):
         offset = np.asarray(slot[:2])-center
         base = math.atan2(offset[1], offset[0]) if np.linalg.norm(offset) > 1e-3 else slot[2]+math.pi
-        candidates = []
+        heading = np.array([math.cos(slot[2]), math.sin(slot[2])])
+        setback = target['radius'] + margin + offset @ heading
+        straight = np.asarray(slot[:2]) - setback * heading
+        candidates = [Pose2D(*straight, slot[2])]
         for extra in (0., .15, .3, .5):
             for step in range(0, 13):
                 for sign in ((1,) if step == 0 else (1, -1)):

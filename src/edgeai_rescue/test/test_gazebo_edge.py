@@ -142,7 +142,8 @@ def test_bridge_launch_matches_local_fleet_profile(tmp_path, monkeypatch, count,
         'config_file': str(pkg/'config/mission.yaml'), 'mission_mode': 'edge_bridge', 'num_robots': str(count),
         'map_yaml': str(pkg/'maps/rescue_reference.yaml'), 'map_image': '', 'evidence_dir': str(tmp_path),
         'gz_args': '-r -s', 'bridge_host': '127.0.0.1', 'bridge_port': str(launch.DEFAULT_PORT),
-        'enable_rviz': 'true', 'fleet_profile': str(pkg/'config'/profile) if isolated else '',
+        'enable_rviz': 'true', 'enable_traffic': 'auto',
+        'fleet_profile': str(pkg/'config'/profile) if isolated else '',
     })
 
     actions = launch.launch_part2(context, pkg, arena)

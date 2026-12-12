@@ -27,6 +27,7 @@ setup(
         'llm_planner = edgeai_rescue.llm_node:main',
         'verifier = edgeai_rescue.verifier_node:main',
         'simulation_monitor = edgeai_rescue.simulation_monitor:main',
+            'traffic = edgeai_rescue.traffic_node:main',
         'peer_obstacles = edgeai_rescue.peer_node:main',
         'generate_reference_map = edgeai_rescue.reference_map:main',
     ]},

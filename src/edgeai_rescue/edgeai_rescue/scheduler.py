@@ -196,6 +196,7 @@ class TaskSpec:
     hold: float               # Remaining dwell time.
     depends_on: list = field(default_factory=list)
     priority: int = 0
+    failed_legs: dict = field(default_factory=dict)  # (robot, slot) -> failures for this task
 
     @property
     def robots_needed(self):
@@ -314,7 +315,8 @@ def plan_schedule(tasks, robots, travel, now, done=None, fixed=None, reservation
         for option in slot_assignments(task, poses, travel, fixed.get(task.id)):
             timing = {robot: arrival(state, robot, task, slot, ready) for robot, slot in option}
             start = max(value[0] for value in timing.values())
-            key = (start+task.hold, sum(value[0] for value in timing.values()), option)
+            failures = sum(task.failed_legs.get(pair, 0) for pair in option)
+            key = (failures, start+task.hold, sum(value[0] for value in timing.values()), option)
             if chosen is None or key < chosen[0]:
                 chosen = (key, option, timing, start)
         if chosen is None:

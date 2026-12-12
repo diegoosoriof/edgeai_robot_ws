@@ -12,7 +12,7 @@ from .verification import LocalizedPose, MeasuredVelocity
 
 
 DEFAULT_PORT = 18868
-WIRE_VERSION = 2
+WIRE_VERSION = 3
 LEASE_SECONDS = 1.
 HANDSHAKE_SECONDS = 3.
 MAX_FRAME = 8192
@@ -93,12 +93,14 @@ def pack_observation(observation):
 def unpack_observation(data, action):
     report = None
     if action is not None:
-        fields(action, 'id status uuid distance_remaining')
+        fields(action, 'id status uuid distance_remaining traffic_waiting')
         if (not positive_int(action['id']) or action['status'] not in tuple(NavigationStatus)
                 or not (action['uuid'] is None or identifier(action['uuid']))
-                or not (action['distance_remaining'] is None or real(action['distance_remaining']))):
+                or not (action['distance_remaining'] is None or real(action['distance_remaining']))
+                or type(action['traffic_waiting']) is not bool
+                or (action['traffic_waiting'] and action['status'] != NavigationStatus.ACTIVE)):
             raise LinkError('Invalid action report')
-        report = NavigationReport(action['id'], NavigationStatus(action['status']))
+        report = NavigationReport(action['id'], NavigationStatus(action['status']), action['traffic_waiting'])
     if data is None:
         return None
     fields(data, 'stamp frame available localized pose tf_stamp pose_stamp scan_stamp xy_variance yaw_variance velocity')
@@ -117,15 +119,16 @@ def unpack_observation(data, action):
 
 
 def unpack_progress(data):
-    fields(data, 'seen clock state moving active run_id')
-    active = data['active']
+    fields(data, 'seen clock state moving_robots active run_id')
+    active, moving = data['active'], data['moving_robots']
     if (not identifier(data['run_id']) or not positive_int(data['seen']) or not real(data['clock']) or data['clock'] < 0.
             or data['state'] not in ('WAITING_FOR_READY', 'WAITING_FOR_PLAN', 'EXECUTING', 'COMPLETED', 'FAILED', 'STOPPED')
-            or type(data['moving']) is not bool or not isinstance(active, dict) or len(active) > 4
+            or not isinstance(moving, list) or len(moving) > 4 or not all(map(identifier, moving))
+            or len(set(moving)) != len(moving) or not isinstance(active, dict) or len(active) > 4
             or any(not identifier(target) or not isinstance(robots, list) or not 1 <= len(robots) <= 4
                    or not all(map(identifier, robots)) or len(set(robots)) != len(robots)
                    for target, robots in active.items())
-            or ((data['moving'] or active) and data['state'] != 'EXECUTING')):
+            or ((moving or active) and data['state'] != 'EXECUTING')):
         raise LinkError('Invalid mission progress')
     return data
 

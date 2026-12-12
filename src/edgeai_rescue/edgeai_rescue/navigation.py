@@ -1,6 +1,10 @@
 """Asynchronous Nav2 action/lifecycle transport for the mission FSM."""
 
+from collections import deque
 from dataclasses import dataclass
+import json
+import math
+import time
 
 from action_msgs.msg import GoalStatus
 from lifecycle_msgs.srv import GetState
@@ -8,9 +12,11 @@ from nav2_msgs.action import BackUp, ComputePathToPose, NavigateToPose, Spin
 from nav2_msgs.srv import ClearEntireCostmap, GetCostmap
 import numpy as np
 from rclpy.action import ActionClient
+from rclpy.time import Time
+from std_msgs.msg import String
 
 from .geometry import OccupancyGrid, shift_pose, validate_goals
-from .ros_support import pose_message, steady_timer, yaw
+from .ros_support import LATCHED, pose_message, steady_timer, yaw
 
 
 @dataclass
@@ -19,16 +25,21 @@ class Job:
     handle: object = None
     result: object = None
     cancel_requested: bool = False
+    goal_stamp: int = 0
 
 
 class Navigation:
-    def __init__(self, node, config, footprint, control_offset):
+    def __init__(self, node, config, footprint, control_offset, *, traffic=False):
         self.node, self.config, self.footprint = node, config, footprint
         self.control_offset = control_offset
         self.clients, self.planners, self.spinners, self.costmaps = {}, {}, {}, {}
         self.backups = {}
         self.clear_clients, self.lifecycle, self.lifecycle_states, self.lifecycle_pending = {}, {}, {}, {}
         self.jobs, self.plan_jobs, self.clear_futures = {}, {}, []
+        self.goal_stamps = {}
+        self.traffic_reports = deque(maxlen=4)
+        if traffic:
+            node.create_subscription(String, '/rescue/traffic', self.on_traffic, LATCHED)
         self.selection_failed = False
         self.selected_robots = ()
         self.pending_selection = None
@@ -48,6 +59,42 @@ class Navigation:
         self.lifecycle['/map_server/get_state'] = node.create_client(GetState, '/map_server/get_state')
         self.timer = steady_timer(node, .8, self.poll_lifecycle)
         self.selection_timer = steady_timer(node, .1, self.advance_selection)
+
+    def on_traffic(self, message):
+        try:
+            report = json.loads(message.data)
+            stamp = report['time']
+            if not math.isfinite(stamp) or not isinstance(report['robots'], dict):
+                return
+            previous = self.traffic_reports[0][0] if self.traffic_reports else {}
+            if report['run_id'] != previous.get('run_id'):
+                self.traffic_reports.clear()
+            elif stamp <= previous['time']:
+                return
+            self.traffic_reports.appendleft((report, time.monotonic()))
+        except (KeyError, TypeError, ValueError):
+            return
+
+    def traffic_fresh(self, run_id, now):
+        return self._fresh_traffic(run_id, now) is not None
+
+    def _fresh_traffic(self, run_id, now):
+        wall = time.monotonic()
+        # A domain's copy of /clock and the arbiter report arrive independently.
+        return next((report for report, received in self.traffic_reports
+                     if run_id and report['run_id'] == run_id
+                     and 0 <= now - report['time'] < .5 and wall - received < .75), None)
+
+    def traffic_waits(self, run_id, now):
+        report = self._fresh_traffic(run_id, now)
+        if report is None:
+            return set()
+        return {
+            robot for robot, job in self.jobs.items()
+            if job.status == 'ACTIVE' and not job.cancel_requested and job.goal_stamp > 0
+            and (state := report['robots'].get(robot, {})).get('goal_stamp') == job.goal_stamp
+            and state.get('state') in ('yielding', 'blocked', 'clearing')
+        }
 
     def poll_lifecycle(self):
         for service, client in self.lifecycle.items():
@@ -117,8 +164,11 @@ class Navigation:
     def navigate_pose(self, robot, values, feedback_callback=None):
         """NavigateToPose to a map-frame [x, y, yaw] given for base_footprint."""
         goal = NavigateToPose.Goal()
-        goal.pose = pose_message(shift_pose(values, self.control_offset), self.node.get_clock().now().to_msg())
+        stamp = max(self.node.get_clock().now().nanoseconds, self.goal_stamps.get(robot, 0) + 1)
+        self.goal_stamps[robot] = stamp
+        goal.pose = pose_message(shift_pose(values, self.control_offset), Time(nanoseconds=stamp).to_msg())
         job = self.send(self.clients[robot], goal, feedback_callback=feedback_callback)
+        job.goal_stamp = stamp
         self.jobs[robot] = job
         return job
 

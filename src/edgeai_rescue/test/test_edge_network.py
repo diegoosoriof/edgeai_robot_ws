@@ -74,7 +74,7 @@ def test_wire_requires_same_map_and_run(link_pair):
 def test_wall_clock_lease_expires_while_simulation_clock_is_constant():
     lease = CommandLease(10.)
     lease.states.append((2, 10.1))
-    progress = {'seen': 2, 'clock': 3., 'state': 'EXECUTING', 'moving': True,
+    progress = {'seen': 2, 'clock': 3., 'state': 'EXECUTING', 'moving_robots': ['robot2'],
                 'active': {'S1': ['robot2']}, 'run_id': 'run'}
     lease.renew(progress, 10.2)
     with pytest.raises(LinkError, match='replayed'):
@@ -125,7 +125,7 @@ def test_bridge_backup_is_bounded_and_uses_the_same_session_authorization():
     lease = CommandLease(10.)
     lease.states.append((2, 10.1))
     bridge = SimpleNamespace(robot='robot2', config={'map_frame': 'map', 'executor': {'departure_distance': .4}},
-                             armed=False, fault=None, lease=lease, last_goal=0,
+                             armed=False, fault=None, lease=lease, last_goal=0, traffic_enabled=False,
                              adapter=SimpleNamespace(pending=None, in_flight=False, dispatch=dispatched.append))
     command = {'seen': 2, 'id': 1, 'frame': 'map', 'distance': .4}
     with pytest.raises(LinkError, match='Invalid departure'):
@@ -147,7 +147,7 @@ def test_report_validation_rejects_nonfinite_pose():
 
 
 def test_progress_rejects_duplicate_cooperative_participants():
-    progress = {'seen': 2, 'clock': 3., 'state': 'EXECUTING', 'moving': True,
+    progress = {'seen': 2, 'clock': 3., 'state': 'EXECUTING', 'moving_robots': ['robot2'],
                 'active': {'C1': ['robot1', 'robot2']}, 'run_id': 'run'}
     assert unpack_progress(progress) == progress
     with pytest.raises(LinkError, match='Invalid mission progress'):

@@ -16,7 +16,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import yaml
 
-from edgeai_rescue.launch_support import resolve_map, robot_parameters, rviz_configuration
+from edgeai_rescue.launch_support import configure_traffic_navigation, resolve_map, robot_parameters, rviz_configuration
 from edgeai_rescue.configuration import load_mission_config
 from edgeai_rescue.edge_fleet import read_profile, resolve_fleet
 from edgeai_rescue.edge_wire import DEFAULT_PORT, development_port
@@ -28,10 +28,18 @@ def launch_part2(context, share, description_share):
     def value(name):
         return LaunchConfiguration(name).perform(context)
 
-    config_path = Path(value('config_file')).expanduser().resolve()
-    mode, num_robots = value('mission_mode'), int(value('num_robots'))
+    mode = value('mission_mode')
+    num_robots = int(value('num_robots') or (4 if mode == 'fleet' else 2))
+    config_default = 'traffic_row_mission.yaml' if mode == 'fleet' else 'mission.yaml'
+    config_path = Path(value('config_file') or share/'config'/config_default).expanduser().resolve()
+    traffic_setting = value('enable_traffic')
+    traffic = traffic_setting == 'true' or (traffic_setting == 'auto' and mode == 'fleet')
     profile_path = value('fleet_profile')
     edge_mode = mode in ('edge', 'edge_bridge')
+    if traffic and mode not in ('edge_bridge', 'fleet', 'llm'):
+        raise ValueError('enable_traffic requires edge_bridge, fleet, or llm mode')
+    if mode == 'fleet' and num_robots < 2:
+        raise ValueError('The standard rescue mission needs two robots for C1')
     if mode == 'edge' and num_robots != 1:
         raise ValueError('Use one robot for same-process Edge, or use mission_mode:=edge_bridge')
     if profile_path and mode != 'edge_bridge':
@@ -71,6 +79,8 @@ def launch_part2(context, share, description_share):
         config_path = resolved_config
     common = {'use_sim_time': True}
     template = yaml.safe_load((share/'config/nav2.yaml').read_text())
+    paddings = (configure_traffic_navigation(template, config, share/'config', temporary_path)
+                if traffic else (None, None))
     descriptions = {}
     for robot in config['robots']:
         descriptions[robot] = describe_robot(description_share/'urdf/edgeai_robot_real.urdf.xacro', robot)
@@ -98,7 +108,8 @@ def launch_part2(context, share, description_share):
         env = environments[robot]
         description, _ = descriptions[robot]
         params_path = temporary_path/f'{robot}_nav2.yaml'
-        params = robot_parameters(template, robot, start, footprint, control_offset, include_peers=not single_edge)
+        params = robot_parameters(template, robot, start, footprint, control_offset, include_peers=not single_edge,
+                                  paddings=paddings)
         params_path.write_text(yaml.safe_dump(params, sort_keys=False))
         spawn = shift_pose([start['x'], start['y'], start['yaw']], control_offset)
         prefix = f'/{robot}'
@@ -143,6 +154,7 @@ def launch_part2(context, share, description_share):
             }]))
     settings = [common, {'config_file': str(config_path), 'evidence_dir': str(evidence), 'num_robots': num_robots,
                          'footprint': flat_footprint, 'control_offset_x': control_offset}]
+    traffic_settings = {'enable_traffic': traffic}
     if mode == 'fsm':
         mission = [Node(package='edgeai_rescue', executable='mission', name='rescue_mission', output='screen',
                         parameters=settings+[
@@ -160,15 +172,26 @@ def launch_part2(context, share, description_share):
                  output='screen', additional_env=environments[robot], parameters=settings+[{
                      'robot_name': robot, 'bridge_host': endpoints[robot][0], 'bridge_port': endpoints[robot][1],
                      'publish_fleet_progress': robot == leader,
+                     **traffic_settings,
                  }])
             for robot in config['robots']
         ]
     else:
-        executor = {'time_budget': float(value('time_budget'))} if value('time_budget') else {}
+        executor = dict(traffic_settings)
+        if value('time_budget'):
+            executor['time_budget'] = float(value('time_budget'))
+        if mode == 'fleet':
+            remaining = config['timing']['combined_budget'] - float(value('elapsed_before_part2'))
+            if remaining <= 0.:
+                raise ValueError('The combined mission time budget is exhausted')
+            executor.setdefault('time_budget', remaining)
+            executor.update(standard_mission=True, autostart_mission=value('autostart_mission') == 'true')
         mission = [
             Node(package='edgeai_rescue', executable='task_executor', name='rescue_task_executor',
                  output='screen', parameters=settings+[executor]),
-            Node(package='edgeai_rescue', executable='llm_planner', name='rescue_llm_planner', output='screen',
+        ]
+        if mode == 'llm':
+            mission.append(Node(package='edgeai_rescue', executable='llm_planner', name='rescue_llm_planner', output='screen',
                  condition=IfCondition(LaunchConfiguration('enable_llm')),
                  parameters=settings+[{
                      'api_base': value('llm_api_base'), 'model': value('llm_model'),
@@ -179,17 +202,17 @@ def launch_part2(context, share, description_share):
                      'max_attempts': int(value('llm_max_attempts')),
                      'max_response_bytes': int(value('llm_max_response_bytes')),
                      'json_mode': value('llm_json_mode').lower() == 'true',
-                 }]),
-        ]
+                 }]))
     rviz_path = share/'rviz/rescue_part2.rviz'
     if value('enable_rviz').lower() == 'true':
-        rviz = rviz_configuration(yaml.safe_load(rviz_path.read_text()), [leader] if domains else config['robots'])
+        rviz = rviz_configuration(yaml.safe_load(rviz_path.read_text()), [leader] if domains else config['robots'],
+                                  traffic=traffic)
         rviz_path = temporary_path/'rescue_part2.rviz'
         rviz_path.write_text(yaml.safe_dump(rviz, sort_keys=False))
     if domains:
         monitoring = [Node(package='edgeai_rescue', executable='simulation_monitor', name='rescue_verifier',
                            output='screen', additional_env=environments[leader],
-                           parameters=settings+[{'robot_domains': list(domains.values())}])]
+                           parameters=settings+[{'robot_domains': list(domains.values()), **traffic_settings}])]
         monitoring += [
             Node(package='edgeai_rescue', executable='peer_obstacles', name=f'rescue_peer_obstacles_{robot}',
                  output='screen', additional_env=environments[robot], parameters=settings+[{'robot_name': robot}])
@@ -200,6 +223,9 @@ def launch_part2(context, share, description_share):
             Node(package='edgeai_rescue', executable='verifier', name='rescue_verifier', output='screen', parameters=settings),
             Node(package='edgeai_rescue', executable='peer_obstacles', name='rescue_peer_obstacles', output='screen', parameters=settings),
         ]
+        if traffic:
+            monitoring.append(Node(package='edgeai_rescue', executable='traffic', name='rescue_traffic',
+                                   output='screen', parameters=settings))
     actions.extend([
         *monitoring,
         *mission,
@@ -217,13 +243,15 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('map_yaml', default_value=str(share/'maps/rescue_reference.yaml')),
         DeclareLaunchArgument('map_image', default_value='', description='Optional override for the map image path'),
-        DeclareLaunchArgument('config_file', default_value=str(share/'config/mission.yaml')),
+        DeclareLaunchArgument('config_file', default_value='', description='Mission config override'),
         DeclareLaunchArgument('evidence_dir', default_value='runs/part2'),
         DeclareLaunchArgument('autostart_mission', default_value='true', choices=['true', 'false']),
-        DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'llm', 'edge', 'edge_bridge'],
-                              description='fsm, llm, same-process edge, or separate-process edge_bridge'),
-        DeclareLaunchArgument('num_robots', default_value='2', choices=['1', '2', '3', '4'],
-                              description='Robots to spawn. fsm needs 2, edge needs 1, edge_bridge supports 1–4'),
+        DeclareLaunchArgument('mission_mode', default_value='fsm', choices=['fsm', 'fleet', 'llm', 'edge', 'edge_bridge'],
+                              description='fsm, fleet S1/C1, llm, same-process edge, or standalone edge_bridge'),
+        DeclareLaunchArgument('enable_traffic', default_value='auto', choices=['auto', 'true', 'false'],
+                              description='Enable Nav2 path reservations. Auto enables traffic in fleet mode'),
+        DeclareLaunchArgument('num_robots', default_value='', choices=['', '1', '2', '3', '4'],
+                              description='Robots to spawn. Defaults to four in fleet mode and two elsewhere'),
         DeclareLaunchArgument('edge_robot', default_value='robot2',
                               description='One configured arena robot for the standalone S1 demonstration'),
         DeclareLaunchArgument('bridge_host', default_value='127.0.0.1'),

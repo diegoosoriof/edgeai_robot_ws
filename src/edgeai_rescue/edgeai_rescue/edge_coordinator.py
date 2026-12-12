@@ -46,6 +46,7 @@ class BackupGoal:
 class NavigationReport:
     goal_id: int
     status: NavigationStatus
+    traffic_waiting: bool = False
 
 
 @dataclass
@@ -130,7 +131,7 @@ class EdgeCoordinator:
             raise ValueError('Coordinator time must be finite, positive and strictly increasing')
         self.last_tick = now
         observations = self.adapter.observe(now)
-        estimates = {}
+        estimates, traffic_waits = {}, set()
         for robot in self.robots:
             observation = observations.get(robot)
             if observation is None or not self._valid_observation(robot, observation, now):
@@ -145,6 +146,8 @@ class EdgeCoordinator:
                     and isinstance(report.status, NavigationStatus)
                     and report.status != NavigationStatus.PENDING):
                 progress.status = report.status
+                if report.status == NavigationStatus.ACTIVE and report.traffic_waiting:
+                    traffic_waits.add(robot)
 
         localized = {robot: robot in estimates and self.ready_samples[robot] >= self.localization['ready_samples']
                      for robot in self.robots}
@@ -169,7 +172,8 @@ class EdgeCoordinator:
         poses = {robot: (item.pose.x, item.pose.y, item.pose.yaw) for robot, item in estimates.items()}
         navigation = {robot: progress.status for robot, progress in self._goals.items()}
         inputs = ExecutorInputs(ready=True, localized=localized, poses=poses,
-                                navigation=navigation, verification=self.verification['targets'])
+                                navigation=navigation, verification=self.verification['targets'],
+                                traffic_waits=traffic_waits)
         effects = mission.step(now, inputs)
         if mission.terminal:
             self.verifier.set_active({})
