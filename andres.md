@@ -28,3 +28,68 @@ ros2 run tf2_ros static_transform_publisher \
 ```
 
 ros2 launch edgeai_robot_description map_alignment.launch.py
+
+
+# TO RUN on the robot
+
+## Exploration
+
+ROBOT 1:
+
+Terminal 1
+
+```bash
+bash /home/dopey/team_code/latrum/edgeai_robot_ws/robot_start.sh --all
+```
+
+Terminal 2:
+
+```bash
+cd dd2419_ws/
+pixi run ros2 topic list
+pixi run --frozen printenv ROS_DOMAIN_ID
+```
+
+Terminal 3:
+
+JUST ONCE TO INSTALL 
+```bash
+pixi install
+pixi run colcon build --symlink-install
+```
+
+```bash
+cd ~/team_code/latrum/edgeai_robot_ws
+pixi shell
+export ROS_DOMAIN_ID=3
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+
+./start_part1.sh --hardware odom_frame:=odom base_frame:=base_link \
+  camera_frame:=realsense_camera_color_optical_frame
+
+```
+
+Terminal 4:
+```bash
+
+cd ~/team_code/latrum/edgeai_robot_ws
+pixi shell                                  # optional
+export ROS_DOMAIN_ID=3
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+
+./part1_control.sh --hardware preflight     # must succeed before start
+./part1_control.sh --hardware start         # robot begins exploring
+./part1_control.sh --hardware status        # repeat as needed
+./part1_control.sh --hardware save          # stops exploring and freezes the map
+
+```
+
+My computer:
+```bash
+pixi shell
+export ROS_DOMAIN_ID=3
+EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+rviz2 -d src/edgeai_robot_description/rviz/part1_hardware.rviz
+```
+
+## 

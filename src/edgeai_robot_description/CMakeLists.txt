@@ -15,7 +15,7 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
-install(PROGRAMS scripts/generate_rescue_targets.py
+install(PROGRAMS scripts/generate_rescue_targets.py scripts/velocity_adapter.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)

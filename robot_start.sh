@@ -5,6 +5,8 @@ set -Eeuo pipefail
 BASE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROBOT_WS="${ROBOT_WS:-$HOME/dd2419_ws}"
 BRIDGE_WS="${BRIDGE_WS:-$HOME/robot_bridge_ws}"
+# Runs with the ROBOT_WS Pixi environment, which provides robp_interfaces.
+VELOCITY_ADAPTER="$BASE/src/edgeai_robot_description/scripts/velocity_adapter.py"
 LOCK_FILE="/tmp/grumpy_robot_start_${UID}.lock"
 LOG_ROOT="${ROBOT_LOG_DIR:-$HOME/robot_logs}"
 MODE="${1:---all}"
@@ -27,7 +29,7 @@ for executable in pixi flock setsid pgrep ps awk; do
   command -v "$executable" >/dev/null || { echo "Missing command: $executable" >&2; exit 1; }
 done
 [[ -d "$ROBOT_WS" ]] || { echo "Missing ROS workspace: $ROBOT_WS" >&2; exit 1; }
-[[ -f "$BRIDGE_WS/scripts/velocity_adapter.py" ]] || { echo "Missing velocity adapter" >&2; exit 1; }
+[[ -f "$VELOCITY_ADAPTER" ]] || { echo "Missing velocity adapter: $VELOCITY_ADAPTER" >&2; exit 1; }
 [[ -f "$BRIDGE_WS/src/robot_odometry/robot_odometry/odometry_node.py" ]] || { echo "Missing odometry node" >&2; exit 1; }
 
 if [[ "$MODE" == --all ]]; then
@@ -163,7 +165,7 @@ if [[ "$MODE" == --all ]]; then
   start_module tf_imu pixi run --frozen ros2 run tf2_ros static_transform_publisher --x 0.00107 --y 0 --z 0.02361 --roll 3.141592653589793 --pitch 0 --yaw 1.5707963267948966 --frame-id base_link --child-frame-id imu_link
 fi
 
-start_module velocity_adapter pixi run --frozen python "$BRIDGE_WS/scripts/velocity_adapter.py"
+start_module velocity_adapter pixi run --frozen python "$VELOCITY_ADAPTER"
 
 echo
 echo "Launcher running. Logs: $SESSION_DIR"
