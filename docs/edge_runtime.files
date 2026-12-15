@@ -31,6 +31,7 @@ src/edgeai_robot_description/config/rescue_robots.yaml
 src/edgeai_robot_description/config/rescue_targets.yaml
 src/edgeai_aruco/edgeai_aruco/__init__.py
 src/edgeai_aruco/edgeai_aruco/parked_edge.py
+src/edgeai_aruco/edgeai_aruco/part1_hardware.py
 src/edgeai_aruco/edgeai_aruco/stage1_export.py
 src/edgeai_aruco/edgeai_aruco/stage1_upload.py
 edge_node/README.md
@@ -42,6 +43,7 @@ edge_node/station.py
 edge_node/part2.py
 edge_node/part2_results.py
 src/edgeai_rescue/edgeai_rescue/part2_link.py
+src/edgeai_rescue/edgeai_rescue/part2_robot.py
 src/edgeai_rescue/edgeai_rescue/part2_dispatch.py
 src/edgeai_rescue/edgeai_rescue/reservation_clearance.py
 src/edgeai_rescue/edgeai_rescue/traffic.py

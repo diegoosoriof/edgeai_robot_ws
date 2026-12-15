@@ -12,6 +12,7 @@ from unittest.mock import patch
 from edgeai_aruco import parked_edge, stage1_upload
 from edgeai_aruco.stage1_export import export_stage1
 
+from edgeai_rescue import part2_robot
 from edgeai_rescue.edge_snapshot import status
 from edgeai_rescue.part2_dispatch import Dispatcher
 
@@ -104,5 +105,10 @@ def rehearse(watch):
         results = {task['target_id']: len(task['goals']) for task in plan['tasks']}
         if results != {'S1': 1, 'C1': 2} or not status(root)['frozen']:
             raise ValueError('Unexpected plan or missing frozen submission')
+        with patch.object(part2_robot, 'run_ssh', _local_transfer):
+            _, frozen_revision = part2_robot.download('offline-test', run_id, home / 'part2')
+        if frozen_revision != revision:
+            raise ValueError('Part 2 received a different map')
         _dispatch(plan, status(root)['robots'])
-    print('PASS. Verified the upload, three map downloads, four poses, reservations and both hold types offline.')
+    print('PASS. Verified the upload, three map downloads, four poses, Part 2 download, '
+          'reservations and both hold types offline.')

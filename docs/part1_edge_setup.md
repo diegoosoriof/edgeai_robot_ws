@@ -125,13 +125,14 @@ host key and noninteractive team authentication. Use the organizer's
 approved access method and keep personal keys off shared robots.
 
 Edge needs a writable team directory, Bash, Python 3.10+, NumPy, PyYAML,
-`tar`, `sha256sum`, `cmp`, `mktemp`, `flock` and GNU `mv`.
+`sha256sum`, `cmp`, `mktemp`, `flock` and GNU `mv`. Automatic transfers use
+Python's standard library to unpack Dopey's files and send the Part 2 bundle.
 No new listening service is needed. When checking connectivity, use
 the same account and robot shell planned for the run.
 
 ```bash
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes team-edge \
-  'test -w "$HOME" && command -v tar sha256sum cmp mktemp mv flock python3'
+  'test -w "$HOME" && command -v sha256sum cmp mktemp mv flock python3'
 ```
 
 In the built workspace on **Dopey**, follow the

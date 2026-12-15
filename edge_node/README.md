@@ -17,11 +17,17 @@ cd edge_node
 ./start.sh
 ```
 
-The self-test uses a disposable home directory. It exercises the real upload
-and map download commands locally, simulates three stationary reports, checks
-the four-robot submission and plans one single and one cooperative rescue.
+**First run with no map is expected.** The self-test makes a sample map and
+targets in a disposable directory. It exercises the real upload and map
+download commands locally, simulates three stationary reports, verifies the
+Part 2 download and plans one single and one cooperative rescue.
 It never connects to a robot. Expect `PASS`. The second command waits for
 one **new** upload. Leave it running until it prints the submission and plan.
+
+If an older checkout prints `tar: robot1/map.pgm: Cannot open: Function not implemented`,
+update the code on Edge and the four robots. Dopey supplies the live receiver
+command over SSH. The updated transfers use Python's standard library for
+archive I/O. There is no need to create files in the live inbox.
 
 If the dependency check fails, install the two packages in this folder with
 

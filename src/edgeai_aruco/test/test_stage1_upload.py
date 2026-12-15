@@ -3,10 +3,13 @@
 import json
 import os
 import subprocess
+import tarfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 from edgeai_aruco.stage1_export import export_stage1
+from edgeai_aruco import stage1_upload
 from edgeai_aruco.stage1_upload import upload_snapshot
 
 import pytest
@@ -164,6 +167,30 @@ def test_missing_receipt_is_not_success_but_same_upload_can_be_confirmed(snapsho
     monkeypatch.delenv('FAKE_SSH')
     upload_snapshot(submission, 'team-edge')
     assert set(dest.parent.iterdir()) == {dest}
+
+
+@pytest.mark.parametrize('bad_entry', ['duplicate', 'extra', 'link', 'missing'])
+def test_receiver_requires_exact_regular_files(snapshot, monkeypatch, bad_entry):
+    """Malformed inputs cannot publish a run, even with a valid original manifest."""
+    submission, dest = snapshot
+    source = BytesIO(stage1_upload.snapshot_archive(submission))
+    payload = BytesIO()
+    with tarfile.open(fileobj=source) as original, tarfile.open(fileobj=payload, mode='w') as archive:
+        for item in original:
+            if item.name == 'robot1/map.yaml' and bad_entry in ('missing', 'link'):
+                continue
+            archive.addfile(item, original.extractfile(item))
+        if bad_entry != 'missing':
+            entry = tarfile.TarInfo('extra' if bad_entry == 'extra' else 'robot1/map.yaml')
+            if bad_entry == 'link':
+                entry.type, entry.linkname = tarfile.SYMTYPE, 'map.pgm'
+            archive.addfile(entry)
+    monkeypatch.setattr(stage1_upload, 'snapshot_archive', lambda _: payload.getvalue())
+    with pytest.raises(RuntimeError, match='Unexpected upload entry|Incomplete Robot 1 upload'):
+        upload_snapshot(submission, 'team-edge')
+    assert not dest.exists()
+    assert not (dest.parent.parent / 'current').exists()
+    assert not list(dest.parent.glob('.upload.*'))
 
 
 def test_retry_cannot_roll_current_map_back(snapshot):

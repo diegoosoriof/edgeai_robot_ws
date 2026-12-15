@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import os
+import shlex
 import sys
 import tarfile
 from io import BytesIO
@@ -21,12 +22,19 @@ from .edge_snapshot import status
 FILES = ('frozen.sha256', 'submission/map.yaml', 'submission/map.pgm',
          'submission/robots.csv', 'submission/targets.csv')
 
+# Edge only needs the Python standard library to send the same archive format.
+_PACK = """import sys, tarfile
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    for name in sys.argv[1:]:
+        archive.add(name, recursive=False)
+"""
+
 
 def download(edge, run, cache):
     """Check all four frozen hashes and identities before publishing files or starting Nav2."""
     validate_run_id(run)
     root = edge_root() or '$HOME/edgeai-stage1'
-    command = f'cd "{root}/runs/{run}" && tar -cf - {" ".join(FILES)}'
+    command = f'cd "{root}/runs/{run}" && python3 -c {shlex.quote(_PACK)} {" ".join(FILES)}'
     data = run_ssh(edge, command)
     dest = cache / 'runs' / run
     dest.parent.mkdir(parents=True, exist_ok=True)

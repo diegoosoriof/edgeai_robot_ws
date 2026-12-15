@@ -22,7 +22,7 @@ import yaml
 
 def check(root):
     """Check local prerequisites without touching any incoming or frozen data."""
-    missing = [name for name in ('tar', 'sha256sum', 'cmp', 'mktemp', 'mv', 'flock', 'python3')
+    missing = [name for name in ('sha256sum', 'cmp', 'mktemp', 'mv', 'flock', 'python3')
                if not shutil.which(name)]
     if missing:
         raise ValueError(f'Missing transfer tools: {", ".join(missing)}')

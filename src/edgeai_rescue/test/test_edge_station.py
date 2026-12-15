@@ -29,9 +29,15 @@ def launch(tmp_path):
 
 def test_edge_can_be_checked_and_rehearsed_with_no_live_data(launch, tmp_path):
     """The self-test must never publish a synthetic map to the real inbox."""
+    # Reproduce the Edge container where tar exists but nested paths fail.
+    tar = tmp_path / 'tar'
+    tar.write_text('#!/bin/sh\necho "tar: robot1/map.pgm: Cannot open: Function not implemented" >&2\nexit 2\n')
+    tar.chmod(0o700)
     assert 'Edge ready' in launch('check').stdout
     assert json.loads(launch('status').stdout)['run_id'] is None
-    assert 'PASS' in launch('self-test').stdout
+    result = launch('self-test').stdout
+    assert 'PASS' in result and 'Part 2 download' in result
+    assert json.loads(launch('status').stdout)['run_id'] is None
     assert not list((tmp_path / 'team').iterdir())
     assert not (tmp_path / 'ssh-called').exists()
     assert not (tmp_path / 'edgeai-stage1').exists()

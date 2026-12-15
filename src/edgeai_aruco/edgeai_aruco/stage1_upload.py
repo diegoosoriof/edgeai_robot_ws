@@ -23,7 +23,25 @@ inbox="$root/incoming"
 mkdir -p "$inbox"
 stage=$(mktemp -d "$inbox/.upload.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-tar -xf - -C "$stage"
+# Some Edge containers cannot open nested paths with system tar. Write only
+# the expected regular files ourselves, without archive-supplied permissions.
+python3 -c '
+import shutil, sys, tarfile
+from pathlib import Path
+out = Path(sys.argv[1])
+(out / "robot1").mkdir()
+required = {"robot1/map.pgm", "robot1/map.yaml", "robot1/robots.csv", "robot1/targets.csv", "frozen.sha256"}
+allowed = required | {"started_ns"}
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+    for member in archive:
+        if member.name not in allowed or not member.isreg():
+            sys.exit("Unexpected upload entry: " + member.name)
+        allowed.remove(member.name)
+        with archive.extractfile(member) as src, (out / member.name).open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+if required & allowed:
+    sys.exit("Incomplete Robot 1 upload")
+' "$stage"
 (cd "$stage/robot1" && sha256sum -c ../frozen.sha256)
 dest="$inbox/$run"
 mv -Tn -- "$stage" "$dest" || [ -d "$dest" ]

@@ -35,7 +35,7 @@ ssh "${options[@]}" -o BatchMode=no -o ControlMaster=yes -o ControlPersist=no \
 ssh "${options[@]}" -o BatchMode=yes -o ControlMaster=no -o ProxyCommand=false "$target" '
     set -eu
     test -w "$HOME" || { echo "Team home is not writable on Edge" >&2; exit 1; }
-    for tool in tar sha256sum cmp mktemp mv flock python3; do
+    for tool in sha256sum cmp mktemp mv flock python3; do
         command -v "$tool" >/dev/null || { echo "Missing Edge command: $tool" >&2; exit 1; }
     done
 '
