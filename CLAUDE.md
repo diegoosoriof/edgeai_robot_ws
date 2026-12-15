@@ -55,6 +55,7 @@ python -m pytest -q -p no:cacheprovider \
 |---|---|
 | Part 1 sim (4 robots; robot1 explores, 3 parked) | `./start_part1.sh`, then in a 2nd terminal `./part1_control.sh start`, `status`, `save` |
 | Part 1 hardware | `./start_part1.sh --hardware odom_frame:=… base_frame:=… camera_frame:=…`, then `./part1_control.sh --hardware preflight\|start\|status\|save` |
+| Hardware SLAM + Nav2 only (RViz 2D Goal Pose) | `EDGEAI_RUNTIME=hardware source ./setup_workspace.bash; ros2 launch edgeai_robot_description navigation.launch.py`, RViz with `rviz/navigation.rviz`. Run it on the robot, not over Wi-Fi. |
 | Validate a Stage 1 bundle on Edge | `PYTHONPATH=src/edgeai_rescue python -m edgeai_rescue.stage1_handoff "$(cat runs/part1/latest_run.txt)/submission" --require-ready` |
 | Part 2 sim | `./start_part2.sh [mission_mode:=fsm\|fleet\|llm\|edge\|edge_bridge] [num_robots:=1..4] [enable_traffic:=true]` |
 | Standalone Edge coordinator | `python -m edgeai_rescue.edge_client --map-yaml … --mission-config … --arena-share src/edgeai_robot_description --footprint-file … --fleet <profile> --plan <plan>`. For the full commands, see `src/edgeai_rescue/README.md`. |
