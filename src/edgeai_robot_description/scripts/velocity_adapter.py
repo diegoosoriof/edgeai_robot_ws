@@ -19,9 +19,9 @@ class VelocityAdapter(Node):
         # (2026-12-15): duty 0.10 -> 0.09 m/s; the wheels stall below about
         # 0.04 duty straight and 0.055 turning, and right turns are weaker.
         # Nav2's hardware profile in part1.launch.py commands in these units / 10.
-        self.max_linear = 0.15
+        self.max_linear = 0.5
         self.max_angular = 1.0
-        self.max_duty = 0.15
+        self.max_duty = 0.6
 
         # Estimated wheel linear speed per unit duty.
         # Placeholder requiring experimental calibration.
