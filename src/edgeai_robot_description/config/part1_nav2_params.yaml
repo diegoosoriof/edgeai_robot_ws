@@ -81,7 +81,8 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.1
+        # Round the 0.185 m padded inscribed radius up to the next 0.05 m cell.
+        inflation_radius: 0.20
       voxel_layer:
         plugin: nav2_costmap_2d::VoxelLayer
         enabled: true

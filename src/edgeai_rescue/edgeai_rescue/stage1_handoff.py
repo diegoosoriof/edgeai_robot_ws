@@ -9,8 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from .edge_demo import load_reference_map
-from .edge_fleet import validate_robot_id
+from .edge_inputs import load_reference_map, validate_robot_id
 
 
 MAP_KEYS = ('image', 'mode', 'resolution', 'origin', 'negate', 'occupied_thresh', 'free_thresh', 'frame_id')

@@ -7,7 +7,7 @@ from nav2_msgs.action import Spin
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Empty
 
 from mrtsp_exploration_ros2.explorer_node import MRTSPExplorerNode
 from mrtsp_exploration_ros2.occupancy_grid import OccupancyGridAdapter
@@ -28,6 +28,8 @@ class Part1Explorer(MRTSPExplorerNode):
         self.spin_client = ActionClient(self, Spin, '/spin')
         latch = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.stopped_pub = self.create_publisher(Bool, '/part1/explorer_stopped', latch)
+        # Completion is a one-shot event. Never replay a previous run's finish.
+        self.complete_pub = self.create_publisher(Empty, '/part1/exploration_complete', 1)
         self.create_subscription(
             Bool, '/part1/run_enabled', self.on_run_enabled, latch,
         )
@@ -83,7 +85,10 @@ class Part1Explorer(MRTSPExplorerNode):
                 # The turn may expose more of the live map. Let the next
                 # planning cycle check again before declaring completion.
                 return
+        was_complete = self.exploration_complete
         super()._handle_exploration_complete(robot_state, optimized_map_msg)
+        if self.exploration_complete and not was_complete:
+            self.complete_pub.publish(Empty())
 
     def _compute_frontier_order(self, frontiers, map_adapter, robot_state):
         now = self.get_clock().now().nanoseconds

@@ -7,8 +7,7 @@ if [[ "${1:-}" == --hardware ]]; then
     EDGEAI_RUNTIME=hardware
     shift
 fi
-source "$WS_DIR/setup_workspace.bash"
-export ROS_LOG_DIR="$WS_DIR/log/part1"
+source "$WS_DIR/setup_part1.bash"
 
 trigger() {
     local response
@@ -66,6 +65,26 @@ case "${1:-}" in
       exit 1
     fi
     printf 'Stage 1 submission saved in %s\n' "$submission"
+    python - "$run_dir/timing_summary.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+import time
+
+from edgeai_aruco.stage1_upload import SSH_TIMEOUT
+
+summary = Path(sys.argv[1])
+deadline = time.monotonic() + SSH_TIMEOUT + 5
+while upload := json.loads(summary.read_text()).get('edge_upload'):
+    if upload['state'] == 'uploaded':
+        print('Edge verified Robot 1 snapshot at', upload['destination'])
+        break
+    if upload['state'] == 'failed':
+        sys.exit(f"Edge upload failed: {upload['error']}. Repeat Save to retry this snapshot.")
+    if time.monotonic() >= deadline:
+        sys.exit('Edge upload is unconfirmed. Keep the launch running and check status.')
+    time.sleep(.25)
+PY
     ;;
   status)
     timeout 15 ros2 lifecycle get /robot1/slam_toolbox

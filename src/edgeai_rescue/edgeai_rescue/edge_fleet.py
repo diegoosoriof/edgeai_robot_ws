@@ -5,6 +5,7 @@ import re
 
 import yaml
 
+from .edge_inputs import validate_robot_id
 from .edge_wire import development_port, real
 
 
@@ -16,12 +17,6 @@ LOOPBACK = '127.0.0.1'
 class FleetProfile:
     entries: list
     telemetry_endpoint: tuple[str, int] | None = None
-
-
-def validate_robot_id(robot):
-    if not isinstance(robot, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', robot):
-        raise ValueError(f'Invalid robot ID: {robot!r}')
-    return robot
 
 
 def profile_endpoint(value):

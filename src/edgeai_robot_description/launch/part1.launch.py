@@ -1,6 +1,5 @@
 """Part 1 exploration on the simulated arena or on existing hardware drivers."""
 
-import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -8,8 +7,10 @@ from uuid import uuid4
 import yaml
 
 from ament_index_python.packages import get_package_share_directory
+from edgeai_aruco.part1_hardware import EXPLORER, EXPLORER_DOMAIN, NAV_ODOM, ROBOTS, cmd_vel_gain
+from edgeai_aruco.stage1_upload import validate_ssh_target
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction,
+from launch.actions import (DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction,
                             RegisterEventHandler, SetEnvironmentVariable)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnShutdown
@@ -19,39 +20,37 @@ from launch_ros.actions import LifecycleNode, Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
-# The robot's velocity_adapter multiplies /cmd_vel by 10 before its limits
-# (0.15 m/s, 1.0 rad/s, duty 0.15), so hardware Nav2 speeds are real speeds / 10.
-# Time windows that project the commanded velocity ahead are scaled up to match,
-# with margin. Tuned on Dopey on 2026-12-15 with SLAM and Nav2 running on the robot.
-HARDWARE_VELOCITY_SCALE = 10.0
-HARDWARE_TIME_SCALE = 12.0
-HARDWARE_NAVIGATION = {
-    'controller_server': {
-        'controller_frequency': 10.0,
-        'FollowPath': {
-            'desired_linear_vel': 0.14 / HARDWARE_VELOCITY_SCALE,
-            'rotate_to_heading_angular_vel': 0.8 / HARDWARE_VELOCITY_SCALE,
-            # Wide: the controller limits turning around the measured (unscaled) odometry rate.
-            'max_angular_accel': 10.0,
-            # Below about 0.04 duty the wheels do not move.
-            'regulated_linear_scaling_min_speed': 0.06 / HARDWARE_VELOCITY_SCALE,
-            'min_approach_linear_velocity': 0.06 / HARDWARE_VELOCITY_SCALE,
-            'approach_velocity_scaling_dist': 0.3,
-            'use_cost_regulated_linear_velocity_scaling': False,
-            'max_allowed_time_to_collision_up_to_carrot': 1.0 * HARDWARE_TIME_SCALE,
+def hardware_navigation(gain):
+    """Match the adapter's input units and keep the Dopey tuning at gain 10."""
+    # The lookahead uses the commanded speed before the adapter applies its gain.
+    time_scale = 1.2 * gain
+    return {
+        'controller_server': {
+            'controller_frequency': 10.0,
+            'FollowPath': {
+                'desired_linear_vel': 0.14 / gain,
+                'rotate_to_heading_angular_vel': 0.8 / gain,
+                # Wide: the controller limits turning around the measured (unscaled) odometry rate.
+                'max_angular_accel': 10.0,
+                # Below about 0.04 duty the wheels do not move.
+                'regulated_linear_scaling_min_speed': 0.06 / gain,
+                'min_approach_linear_velocity': 0.06 / gain,
+                'approach_velocity_scaling_dist': 0.3,
+                'use_cost_regulated_linear_velocity_scaling': False,
+                'max_allowed_time_to_collision_up_to_carrot': 1.0 * time_scale,
+            },
         },
-    },
-    'velocity_smoother': {
-        'max_velocity': [0.14 / HARDWARE_VELOCITY_SCALE, 0.0, 0.8 / HARDWARE_VELOCITY_SCALE],
-        'min_velocity': [-0.14 / HARDWARE_VELOCITY_SCALE, 0.0, -0.8 / HARDWARE_VELOCITY_SCALE],
-        'max_accel': [1.0 / HARDWARE_VELOCITY_SCALE, 0.0, 5.0 / HARDWARE_VELOCITY_SCALE],
-        'max_decel': [-1.0 / HARDWARE_VELOCITY_SCALE, 0.0, -5.0 / HARDWARE_VELOCITY_SCALE],
-    },
-    'collision_monitor': {'FootprintApproach': {'time_before_collision': 1.2 * HARDWARE_TIME_SCALE}},
-    'behavior_server': {'max_rotational_vel': 0.8 / HARDWARE_VELOCITY_SCALE,
-                        'min_rotational_vel': 0.6 / HARDWARE_VELOCITY_SCALE,
-                        'simulate_ahead_time': 2.0 * HARDWARE_TIME_SCALE},
-}
+        'velocity_smoother': {
+            'max_velocity': [0.14 / gain, 0.0, 0.8 / gain],
+            'min_velocity': [-0.14 / gain, 0.0, -0.8 / gain],
+            'max_accel': [1.0 / gain, 0.0, 5.0 / gain],
+            'max_decel': [-1.0 / gain, 0.0, -5.0 / gain],
+        },
+        'collision_monitor': {'FootprintApproach': {'time_before_collision': 1.2 * time_scale}},
+        'behavior_server': {'max_rotational_vel': 0.8 / gain,
+                            'min_rotational_vel': 0.6 / gain,
+                            'simulate_ahead_time': 2.0 * time_scale},
+    }
 
 
 def merge_settings(settings, overrides):
@@ -75,10 +74,10 @@ def hardware_fleet(path, count):
     expected = [f'robot{index}' for index in range(2, count + 1)]
     if not isinstance(parked, dict) or set(parked) != set(expected):
         raise ValueError(f'hardware_fleet_file must configure the parked robots: {expected}')
-    domains = {int(os.environ.get('ROS_DOMAIN_ID', '0'))}
+    domains = {EXPLORER_DOMAIN}
     for robot in expected:
         entry = parked[robot]
-        domain = entry['domain_id']
+        domain = entry.setdefault('domain_id', ROBOTS[robot][1])
         if type(domain) is not int or not 0 <= domain <= 232 or domain in domains:
             raise ValueError(f'{robot} needs a distinct ROS domain ID from 0 to 232')
         domains.add(domain)
@@ -111,7 +110,7 @@ def navigation_config(source, clock, frames, topics):
                     section[key] = replacements[value]
         params.update(clock)
     if replacements:
-        merge_settings(settings, HARDWARE_NAVIGATION)
+        merge_settings(settings, hardware_navigation(cmd_vel_gain()))
     with NamedTemporaryFile(mode='w', prefix='edgeai-part1-nav2-', suffix='.yaml', delete=False) as config:
         yaml.safe_dump(settings, config)
     return Path(config.name)
@@ -126,6 +125,10 @@ def launch_part1(context):
     starts = Path(args['robots_file'])
     catalog = args['target_catalog']
     count = int(args['robot_count'] or ('1' if hardware else '4'))
+    if args['edge_ssh']:
+        if not hardware or count != 1:
+            raise ValueError('edge_ssh requires mode:=hardware robot_count:=1')
+        validate_ssh_target(args['edge_ssh'])
     enable_rviz = args['enable_rviz'] or ('false' if hardware else 'true')
     parked = hardware_fleet(args['hardware_fleet_file'], count) if hardware else []
     robot_ids = (['robot1', *(robot for robot, _ in parked)] if hardware
@@ -142,6 +145,8 @@ def launch_part1(context):
     odom_topic = args['odom_topic'] if hardware else '/robot1/odom'
     if hardware:
         validate_frames(odom_frame, base_frame, camera_frame)
+        if odom_topic == NAV_ODOM:
+            raise ValueError(f'The driver odometry topic must be distinct from {NAV_ODOM}')
     base_frames = [base_frame, *(f'{robot}/base_footprint' for robot in robot_ids[1:])]
     odom_frames = [odom_frame, *(f'{robot}/odom' for robot in robot_ids[1:])]
     odom_topics = [odom_topic, *(f'/{robot}/odom' for robot in robot_ids[1:])]
@@ -177,6 +182,9 @@ def launch_part1(context):
         markers = yaml.safe_load(Path(catalog).read_text())
         perception = [str(aruco / 'config/aruco.yaml'), clock]
         platform = [
+            SetEnvironmentVariable('ROS_DOMAIN_ID', str(EXPLORER_DOMAIN)),
+            LogInfo(msg=f'Hardware explorer robot1: {EXPLORER} on ROS domain {EXPLORER_DOMAIN}, '
+                        f'expected /cmd_vel driver gain {cmd_vel_gain():g}'),
             Node(package='edgeai_aruco', executable='aruco_detector', namespace='robot1', output='screen',
                  parameters=[*perception, {
                      'dictionary': markers['dictionary'], 'marker_size': markers['marker_size'],
@@ -214,7 +222,7 @@ def launch_part1(context):
             ]),
         ]
     frames = {'robot1/base_footprint': base_frame, 'robot1/odom': odom_frame}
-    topics = {'/robot1/scan': scan_topic, '/robot1/odom': odom_topic,
+    topics = {'/robot1/scan': scan_topic, '/robot1/odom': NAV_ODOM,
               '/robot1/cmd_vel': args['cmd_vel_topic']}
     nav_file = navigation_config(share / 'config/part1_nav2_params.yaml', clock,
                                  frames if hardware else {}, topics if hardware else {})
@@ -265,6 +273,7 @@ def launch_part1(context):
                  'image_topic': args['image_topic'], 'camera_info_topic': args['camera_info_topic'],
                  'cmd_vel_topic': args['cmd_vel_topic'],
                  'target_catalog': catalog,
+                 'edge_ssh': ParameterValue(LaunchConfiguration('edge_ssh'), value_type=str),
                  'organizer_frame': ParameterValue(LaunchConfiguration('organizer_frame'), value_type=str),
                  'map_to_organizer': map_to_organizer,
                  'output_root': LaunchConfiguration('output_root'),
@@ -286,6 +295,8 @@ def generate_launch_description():
         DeclareLaunchArgument('gz_args', default_value='-r'),
         DeclareLaunchArgument('gz_partition', default_value=f'edgeai_part1_{uuid4().hex}'),
         DeclareLaunchArgument('output_root', default_value=str(Path.cwd() / 'runs/part1')),
+        DeclareLaunchArgument('edge_ssh', default_value='',
+                              description='Team SSH alias or user@host for automatic Robot 1 upload on finish'),
         DeclareLaunchArgument('robot_count', default_value='', choices=['', '1', '2', '3', '4']),
         DeclareLaunchArgument('robots_file', default_value=str(share / 'config/stage1_robots.yaml')),
         DeclareLaunchArgument('hardware_fleet_file', default_value=''),

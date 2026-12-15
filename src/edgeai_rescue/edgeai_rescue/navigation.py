@@ -28,14 +28,68 @@ class Job:
     goal_stamp: int = 0
 
 
-class Navigation:
+class ActionJobs:
+    """Track action acceptance, cancellation and terminal results in both robot runtimes."""
+
+    def __init__(self, node):
+        self.node = node
+        self.jobs = {}
+
+    def send(self, client, goal, feedback_callback=None):
+        job = Job()
+        if not client.server_is_ready():
+            job.status = 'FAILED'
+            return job
+        future = client.send_goal_async(goal, feedback_callback=feedback_callback)
+        future.add_done_callback(lambda done: self.accepted(job, done))
+        return job
+
+    def accepted(self, job, future):
+        try:
+            job.handle = future.result()
+            if not job.handle.accepted:
+                job.status = 'REJECTED'
+                return
+            job.status = 'ACTIVE'
+            result = job.handle.get_result_async()
+            result.add_done_callback(lambda done: self.finished(job, done))
+            if job.cancel_requested:
+                job.handle.cancel_goal_async()
+        except Exception as error:
+            job.status = 'FAILED'
+            self.node.get_logger().error(f'Nav2 goal request failed: {error}')
+
+    def finished(self, job, future):
+        try:
+            response = future.result()
+            job.result = response.result
+            job.status = ('SUCCEEDED' if response.status == GoalStatus.STATUS_SUCCEEDED
+                          and getattr(response.result, 'error_code', 0) == 0
+                          else 'CANCELED' if response.status == GoalStatus.STATUS_CANCELED else 'FAILED')
+            if job.status == 'FAILED':
+                self.node.get_logger().warning(f'Nav2 action failed: {getattr(job.result, "error_msg", "")}')
+        except Exception as error:
+            job.status = 'FAILED'
+            self.node.get_logger().error(f'Nav2 result failed: {error}')
+
+    def cancel(self, robot):
+        """Cancel one robot's navigation job, leaving the others running."""
+        job = self.jobs.get(robot)
+        if job is not None:
+            job.cancel_requested = True
+            if job.handle and job.status == 'ACTIVE':
+                job.handle.cancel_goal_async()
+
+
+class Navigation(ActionJobs):
     def __init__(self, node, config, footprint, control_offset, *, traffic=False):
-        self.node, self.config, self.footprint = node, config, footprint
+        super().__init__(node)
+        self.config, self.footprint = config, footprint
         self.control_offset = control_offset
         self.clients, self.planners, self.spinners, self.costmaps = {}, {}, {}, {}
         self.backups = {}
         self.clear_clients, self.lifecycle, self.lifecycle_states, self.lifecycle_pending = {}, {}, {}, {}
-        self.jobs, self.plan_jobs, self.clear_futures = {}, {}, []
+        self.plan_jobs, self.clear_futures = {}, []
         self.goal_stamps = {}
         self.traffic_reports = deque(maxlen=4)
         if traffic:
@@ -118,43 +172,6 @@ class Navigation:
                 and all(client.server_is_ready() for client in self.backups.values())
                 and all(client.service_is_ready() for client in self.costmaps.values()))
 
-    def send(self, client, goal, feedback_callback=None):
-        job = Job()
-        if not client.server_is_ready():
-            job.status = 'FAILED'
-            return job
-        future = client.send_goal_async(goal, feedback_callback=feedback_callback)
-        future.add_done_callback(lambda done: self.accepted(job, done))
-        return job
-
-    def accepted(self, job, future):
-        try:
-            job.handle = future.result()
-            if not job.handle.accepted:
-                job.status = 'REJECTED'
-                return
-            job.status = 'ACTIVE'
-            result = job.handle.get_result_async()
-            result.add_done_callback(lambda done: self.finished(job, done))
-            if job.cancel_requested:
-                job.handle.cancel_goal_async()
-        except Exception as error:
-            job.status = 'FAILED'
-            self.node.get_logger().error(f'Nav2 goal request failed: {error}')
-
-    def finished(self, job, future):
-        try:
-            response = future.result()
-            job.result = response.result
-            job.status = ('SUCCEEDED' if response.status == GoalStatus.STATUS_SUCCEEDED
-                          and getattr(response.result, 'error_code', 0) == 0
-                          else 'CANCELED' if response.status == GoalStatus.STATUS_CANCELED else 'FAILED')
-            if job.status == 'FAILED':
-                self.node.get_logger().warning(f'Nav2 action failed: {getattr(job.result, "error_msg", "")}')
-        except Exception as error:
-            job.status = 'FAILED'
-            self.node.get_logger().error(f'Nav2 result failed: {error}')
-
     def navigate(self, robot, target):
         goal = NavigateToPose.Goal()
         values = shift_pose(self.config['targets'][target]['goals'][robot], self.control_offset)
@@ -180,14 +197,6 @@ class Navigation:
         job = self.send(self.backups[robot], goal)
         self.jobs[robot] = job
         return job
-
-    def cancel(self, robot):
-        """Cancel one robot's navigation job, leaving the others running."""
-        job = self.jobs.get(robot)
-        if job is not None:
-            job.cancel_requested = True
-            if job.handle and job.status == 'ACTIVE':
-                job.handle.cancel_goal_async()
 
     def spin(self, robot):
         goal = Spin.Goal()

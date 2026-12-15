@@ -1,11 +1,17 @@
 # KTH EdgeAI Robot Workspace
 
 ROS 2 workspace for the KTH EdgeAI Robotics Challenge. Part 1 explores,
-maps and detects ArUco targets. Part 2 runs normal and cooperative rescues
-on a prepared map. The two applications run independently; Part 2 does not
-yet plan from the Part 1 export. In simulation they share an arena and robot
-model. See the [competition handover](EDGE_COMPETITION_HANDOVER.md) for what
-is verified and what remains.
+maps and detects ArUco targets. On Edge, [`edge_node/`](edge_node/README.md)
+combines the four robot poses and plans single and cooperative rescues from
+the Part 1 export. The [Part 2 hardware path](edge_node/PART2.md) sends
+goals to the robot-local Nav2 stacks and arbitrates route reservations. The Part 2 simulator runs independently on a prepared map.
+See the [competition handover](EDGE_COMPETITION_HANDOVER.md) for what is
+verified and what remains.
+
+For real-robot testing, use the [final competition lab plan](docs/final_competition_lab.md),
+the [printable field sheet](docs/final_competition_field_sheet.pdf) and the
+[team test workbook](docs/final_competition_tests.xlsx). The lab plan separates
+hardware checks from the simulation-only rescue commands.
 
 The implementation was reviewed against *KTH EdgeAI Robotics Challenge — Midterm
 Check, Task Description*, proposed for November 12, 2026. See the
@@ -103,21 +109,39 @@ against the shared world.
 
 ### Real robots
 
+For the full five-machine launch order, use the [four-robot field guide](docs/four_robot_start.md).
+It covers driver checks, the Edge upload, the four-pose freeze and the supervised
+Part 2 start.
+
+Confirm the velocity adapter on every robot. Both stages default to
+`EDGEAI_CMD_VEL_GAIN=10` for the adapter included here. Only use
+`export EDGEAI_CMD_VEL_GAIN=1` with a verified driver accepting standard SI
+commands. The separate `navigation.launch.py` is a navigation test without
+the competition recorder or Edge upload.
+
 Start the existing robot drivers as described in the organizer's
 Robot Deployment Guide.
 Part 1 hardware mode never starts Gazebo, keeps RViz off by default for SSH,
 uses system time, and doesn't start a second set of drivers or publish guessed
-transforms. Rebuild after pulling changes. Run on the designated Edge Node
-if it can discover the drivers over ROS 2 DDS; otherwise use an approved
-host on the robot network and transfer the frozen bundle to Edge.
+transforms. Rebuild the robot workspace after pulling changes. On Edge, start
+[`./edge_node/start.sh`](edge_node/README.md) from the cloned repository.
+Then run the single-robot launch on Robot 1 with [automatic upload](docs/part1_edge_setup.md#automatic-upload-from-robot-1).
+**Before Dopey starts**, launch the [parked workers](docs/part1_edge_setup.md#start-the-parked-robots-first)
+on Grumpy (`./start_parked.sh robot2`), Bashful (`./start_parked.sh robot3`)
+and Happy (`./start_parked.sh robot4`). Each retrieves Dopey's verified map
+from Edge and returns its own stationary pose to Edge.
+The alternative four-robot live relay requires a launch host such as Edge
+that can discover all four drivers over ROS 2 DDS.
 
-In the launch and control shells, export the explorer driver's assigned
-`ROS_DOMAIN_ID`, and use the same RMW and network configuration as the drivers.
-Hardware mode does not force loopback; it honors a custom `CYCLONEDDS_URI`.
-Synchronize the hosts' clocks. Before launching, read the live frame names:
+**Dopey is the explorer (`robot1`, ROS domain `3`).** Both Part 1 scripts
+select Dopey's domain automatically with `--hardware`, even if Pixi set
+domain 0. The [hardware assignment](src/edgeai_aruco/edgeai_aruco/part1_hardware.py)
+keeps the software ID `robot1` in the SSH upload and in `robots.csv`.
+Use the driver's RMW and DDS network settings and synchronize the hosts'
+clocks. Before launching, read Dopey's live frame names.
 
 ```bash
-EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+EDGEAI_RUNTIME=hardware source ./setup_part1.bash
 ros2 topic echo /odom --once --qos-reliability best_effort
 ros2 topic echo /lidar/scan --field header --once --qos-reliability best_effort
 ros2 topic echo /realsense/color/camera_info --field header --once --qos-reliability best_effort
@@ -136,6 +160,17 @@ or the calibrated robot description. Assign the observed values to
   camera_frame:="$CAMERA_FRAME"
 ```
 
+For automatic upload, append `edge_ssh:=team-edge` to that command, replacing
+`team-edge` with the verified SSH alias for the team account. Use Robot 1's
+own domain and keep `robot_count:=1` (the hardware default). Natural frontier
+completion or `./part1_control.sh --hardware save` triggers the same stop,
+freeze and verified upload. Check `edge_upload` in the status summary. A
+failed upload can be retried with Save while the launch is running. This
+snapshot contains only Robot 1's pose. The Edge watcher combines it with
+three fresh parked poses and prepares a plan without starting motion. For
+password login see [the SSH wrapper](edge_node/README.md#connect-the-four-robots).
+Without an SSH target, Save exports locally.
+
 The default topics are `/lidar/scan`, `/odom`, `/cmd_vel` (unstamped
 `geometry_msgs/msg/Twist`), `/realsense/color/image_raw`, and
 `/realsense/color/camera_info`. Override them with `scan_topic`, `odom_topic`,
@@ -145,22 +180,26 @@ explorer. Before Start, ensure the navigation stack has command ownership:
 no teleop or Edge command clients should send velocity concurrently. Keep the
 organizer's emergency stop available during physical tests.
 
-For the four-robot run add `robot_count:=4 hardware_fleet_file:=/absolute/path/fleet.yaml`.
+For the separate live relay mode omit `edge_ssh` and add
+`robot_count:=4 hardware_fleet_file:=/absolute/path/fleet.yaml`.
 The hardware launch defaults to one robot for bench testing; that output is
 not a competition submission. The fleet file lists only the three parked
 robots, each with its assigned driver domain and measured frame names, for example:
 
 ```yaml
-robot2: {domain_id: 5, odom_frame: odom, base_frame: base_link}
-robot3: {domain_id: 3, odom_frame: odom, base_frame: base_link}
-robot4: {domain_id: 2, odom_frame: odom, base_frame: base_link}
+robot2: {domain_id: 5, odom_frame: odom, base_frame: base_link}  # Grumpy
+robot3: {domain_id: 0, odom_frame: odom, base_frame: base_link}  # Bashful
+robot4: {domain_id: 2, odom_frame: odom, base_frame: base_link}  # Happy
 ```
 
-Replace these example values with the allocated robot settings; the explorer's
-domain must differ from each parked robot's. Entries can also override
+Replace the example frames with measured values. Omitting `domain_id` uses
+the assignment shown above. Entries can also override
 `odom_topic` and `scan_topic`.
 
 #### Run localization on each robot
+
+With the Edge-only workflow, `start_parked.sh` starts localization automatically.
+The manual launches below are for the separate live relay or standalone tests.
 
 The explorer measures its own pose through SLAM. On **each of the three parked
 robots**, use its own driver domain and measured frame names and run:
@@ -222,7 +261,7 @@ and start it separately on your laptop. Use the explorer's `ROS_DOMAIN_ID`
 and DDS settings on the laptop, which must be able to discover Part 1 over DDS:
 
 ```bash
-EDGEAI_RUNTIME=hardware source ./setup_workspace.bash
+EDGEAI_RUNTIME=hardware source ./setup_part1.bash
 rviz2 -d src/edgeai_robot_description/rviz/part1_hardware.rviz
 ```
 
@@ -284,9 +323,10 @@ Evidence goes to `runs/part1/<UTC timestamp>_<id>/`:
   standstill before publishing the bundle. Repeating Save returns the same
   snapshot. Robots without a valid pose have a status and blank pose fields.
 
-Place the unmodified `submission/` directory on the designated Edge Node and
-validate it there. The command below assumes Part 1 ran on Edge; otherwise
-pass the directory you transferred:
+With the hardware upload workflow, use `./edge_node/start.sh status` on Edge.
+The watcher stores the combined submission and plan in
+`~/edgeai-stage1/runs/<run_id>/`. For a separate, already-complete four-robot
+recording, validate its unmodified `submission/` directory with
 
 ```bash
 run_dir=$(cat runs/part1/latest_run.txt)
@@ -312,7 +352,19 @@ positions are the marker centers projected onto the map plane.
 
 ## Part 2: autonomous rescue
 
-Stop Part 1 before launching Part 2:
+### Edge and the four physical robots
+
+Follow the [Part 2 launch procedure](edge_node/PART2.md) after Edge freezes
+the four-robot submission. Stop the Part 1 launches, keep the drivers and
+start the Edge console with `./edge_node/start.sh part2 --run-id "$RUN_ID"`.
+Each robot runs `./start_part2_robot.sh` through the same team SSH login.
+The console waits for the official start, then assigns live Nav2 goals,
+coordinates route permissions and verifies rescue holds. Validate command
+ownership, stopping and the network on site before enabling motion.
+
+### Midterm simulation
+
+Stop Part 1 before launching the simulator.
 
 ```bash
 ./start_part2.sh elapsed_before_part2:=360.0

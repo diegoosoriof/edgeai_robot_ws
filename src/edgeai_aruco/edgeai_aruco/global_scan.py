@@ -16,7 +16,6 @@ class ScanMap:
 
     def __init__(self, cells, resolution, *, mapped_robots=False):
         self.resolution = resolution
-        self.known = cells >= 0
         self.free = (cells >= 0) & (cells < 20)
         self.occupied = cells >= 65
         self.distance = cv2.distanceTransform((~self.occupied).astype(np.uint8),
@@ -78,31 +77,10 @@ class ScanMap:
         for candidate in self._distinct(coarse, .19, .20, 42):
             sample = self._refine(candidate, hits, clear, .045, 2, math.radians(3))
             refined.append(self._refine(sample, hits, clear, .016, 2, math.radians(1)))
-        refined = self._check_free_rays(refined, hits, laser_origin)
         best, *other = self._distinct(refined, .30, .30, 2)
         if best[4] < min_support or best[0] > .15 or (other and other[0][0] - best[0] < .013):
             return None
         return best[1:4]
-
-    def _check_free_rays(self, candidates, hits, origin):
-        # A scan can end near the right walls while crossing another wall on
-        # the way there. Check the whole free segment for the shortlisted poses.
-        directions = hits - origin
-        ranges = np.linalg.norm(directions, axis=1)
-        steps = np.arange(.27, ranges.max() - .09, .03)
-        rays, indices = np.nonzero(steps < ranges[:, None] - .09)
-        if not len(rays):
-            return candidates
-        samples = origin + directions[rays] * (steps[indices] / ranges[rays])[:, None]
-        checked = []
-        for score, x, y, angle, support in candidates:
-            position = np.array([[x, y]])
-            vectors = samples @ rotation(angle)
-            occupied = self._sample(position, vectors, self.occupied, False)[0]
-            known = self._sample(position, vectors, self.known, False)[0]
-            conflicts = np.bincount(rays[occupied], minlength=len(ranges)) >= 2
-            checked.append((score + .37 * conflicts.mean() + .08 * (~known).mean(), x, y, angle, support))
-        return checked
 
     def _refine(self, candidate, hits, clear, spacing, steps, angle_step):
         offsets = np.arange(-steps, steps + 1) * spacing

@@ -1,5 +1,6 @@
 """Record Part 1 evidence and freeze the shared map, targets and fleet state."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -16,16 +17,19 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, LaserScan
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from vision_msgs.msg import Detection3DArray
 import yaml
 
 from .node import camera_calibration
+from .parked_pose import valid_parked_estimate
+from .part1_hardware import NAV_ODOM
 from .registry import stamp_ns
 from .scan_initializer import nearby, yaw
 from .stage1_export import export_stage1
+from .stage1_upload import upload_snapshot, validate_ssh_target
 
 
 class Part1Recorder(Node):
@@ -38,14 +42,29 @@ class Part1Recorder(Node):
         self.robots = self.declare_parameter('robot_ids', ['robot1', 'robot2', 'robot3', 'robot4']).value
         if not self.robots or self.robots[0] != 'robot1' or len(set(self.robots)) != len(self.robots):
             raise ValueError('Provide a fleet with unique IDs, beginning with explorer robot1')
-        self.map_frame = self.declare_parameter('map_frame', 'map').value
         self.use_sim_time = self.get_parameter('use_sim_time').value
+        self.edge_ssh = self.declare_parameter('edge_ssh', '').value
+        self.upload_pool = self.upload_job = self.edge_upload = None
+        if self.edge_ssh:
+            if self.use_sim_time or list(self.robots) != ['robot1']:
+                raise ValueError('edge_ssh requires the single-robot hardware launch')
+            validate_ssh_target(self.edge_ssh)
+            self.upload_pool = ThreadPoolExecutor(max_workers=1)
+            self.edge_upload = {'state': 'waiting'}
+            self.create_subscription(Empty, '/part1/exploration_complete', self.on_complete, 1)
+        self.map_frame = self.declare_parameter('map_frame', 'map').value
         self.base_frames = dict(zip(self.robots, self.declare_parameter(
             'base_frames', [f'{robot}/base_footprint' for robot in self.robots]).value, strict=True))
         self.odom_frames = dict(zip(self.robots, self.declare_parameter(
             'odom_frames', [f'{robot}/odom' for robot in self.robots]).value, strict=True))
         self.odom_topics = dict(zip(self.robots, self.declare_parameter(
             'odom_topics', [f'/{robot}/odom' for robot in self.robots]).value, strict=True))
+        self.nav_odom = None
+        if not self.use_sim_time:
+            # Nav2 requests reliable odometry. The driver's sensor stream can be best effort.
+            if self.resolve_topic_name(self.odom_topics['robot1']) == self.resolve_topic_name(NAV_ODOM):
+                raise ValueError(f'The driver odometry topic must be distinct from {NAV_ODOM}')
+            self.nav_odom = self.create_publisher(Odometry, NAV_ODOM, 1)
         self.scan_topics = dict(zip(self.robots, self.declare_parameter(
             'scan_topics', [f'/{robot}/scan' for robot in self.robots]).value, strict=True))
         self.camera_frame = self.declare_parameter('camera_frame', 'robot1/camera_optical_frame').value
@@ -72,6 +91,7 @@ class Part1Recorder(Node):
         self.scan_matches = {}
         self.explorer_stopped = False
         self.stop_observed_ns = 0
+        self.allow_incomplete = False
         self.finishing_ns = self.submission = None
         latch = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.enabled_pub = self.create_publisher(Bool, '/part1/run_enabled', latch)
@@ -260,6 +280,11 @@ class Part1Recorder(Node):
         self.odometry[robot] = message
         stamp = stamp_ns(message.header.stamp)
         twist = message.twist.twist
+        if (robot == 'robot1' and self.nav_odom is not None
+                and message.header.frame_id == self.odom_frames[robot]
+                and 0 <= self.get_clock().now().nanoseconds - stamp <= 500_000_000
+                and all(map(math.isfinite, (twist.linear.x, twist.linear.y, twist.angular.z)))):
+            self.nav_odom.publish(message)
         if (math.hypot(twist.linear.x, twist.linear.y) <= .01 and abs(twist.angular.z) <= .02):
             began = self.stationary_since.get(robot, stamp)
             self.stationary_since[robot] = min(began, stamp)
@@ -275,14 +300,7 @@ class Part1Recorder(Node):
         if robot != 'robot1':
             amcl = self.amcl.get(robot)
             match = self.scan_matches.get(robot)
-            if (amcl is None or amcl.header.frame_id != self.map_frame
-                    or not 0 <= now - stamp_ns(amcl.header.stamp) <= 2_500_000_000
-                    or match is None or match.header.frame_id != self.map_frame
-                    or not 0 <= now - stamp_ns(match.header.stamp) <= 12_000_000_000):
-                return row
-            cov = amcl.pose.covariance
-            xy_variance = (cov[0] + cov[7]) / 2 + math.hypot((cov[0] - cov[7]) / 2, cov[1])
-            if not (0 <= xy_variance <= .02 and 0 <= cov[35] <= .10):
+            if not valid_parked_estimate(amcl, match, self.map_frame, now):
                 return row
         try:
             transform = self.buffer.lookup_transform(self.map_frame, self.base_frames[robot], Time())
@@ -335,24 +353,67 @@ class Part1Recorder(Node):
                 'robots_required': count, 'stamp_s': (stamp - self.started_ns) / 1e9,
             })
 
-    def finish(self, request, response):
-        if self.run_dir is None:
-            response.message = 'Start Stage 1 before exporting'
-            return response
+    def on_complete(self, message):
+        """Only an active run can finish automatically."""
+        if self.run_dir is not None:
+            self.request_finish()
+
+    def request_finish(self):
+        """Use one finish timestamp and stop request for both triggers."""
         if self.finishing_ns is None:
             self.finishing_ns = self.get_clock().now().nanoseconds
             self.enabled_pub.publish(Bool(data=False))
             self.get_logger().info('Stage 1 finish requested. Waiting for the explorer to stop.')
+
+    def finish(self, request, response):
+        if self.run_dir is None:
+            response.message = 'Start Stage 1 before exporting'
+            return response
+        # Explicit Save can preserve an unlocalized row at the deadline.
+        self.allow_incomplete = True
+        self.request_finish()
+        if self.edge_upload and self.edge_upload['state'] == 'failed':
+            self.start_upload()
         response.success = True
         response.message = str(self.submission or self.run_dir / 'submission')
         return response
 
+    def start_upload(self):
+        """Run SSH in the background so ROS callbacks remain responsive."""
+        self.edge_upload = {'state': 'uploading'}
+        self.write_summary()
+        self.upload_job = self.upload_pool.submit(upload_snapshot, self.submission, self.edge_ssh)
+        self.get_logger().info(f'Uploading Robot 1 snapshot to {self.edge_ssh}')
+
+    def check_upload(self):
+        """Publish the result from the ROS executor thread."""
+        if self.upload_job is None or not self.upload_job.done():
+            return
+        try:
+            destination = self.upload_job.result()
+        except Exception as error:
+            self.edge_upload = {'state': 'failed', 'error': str(error)}
+            self.get_logger().error(f'Edge upload failed: {error}. Run Save again to retry the frozen snapshot.')
+        else:
+            self.edge_upload = {'state': 'uploaded', 'destination': destination}
+            self.get_logger().info(f'Edge verified Robot 1 snapshot at {destination}')
+        self.upload_job = None
+        self.write_summary()
+
     def maybe_export(self):
-        if (self.finishing_ns is None or self.submission is not None or self.grid is None
+        if self.submission is not None:
+            self.check_upload()
+            return
+        if (self.finishing_ns is None or self.grid is None
                 or not self.explorer_stopped or self.stop_observed_ns < self.finishing_ns):
             return
         now = self.get_clock().now().nanoseconds
         robots = [self.robot_row(robot, now) for robot in self.robots]
+        if self.upload_pool is not None and not self.allow_incomplete and robots[0]['status'] != 'localized':
+            self.get_logger().warning(
+                'Waiting for fresh Robot 1 map localization before automatic upload. '
+                'Use Save at the deadline to preserve an incomplete pose.', throttle_duration_sec=5.)
+            return
         for row in robots:
             robot = row['robot_id']
             if robot == 'robot1' or row['status'] != 'unavailable':
@@ -368,6 +429,8 @@ class Part1Recorder(Node):
             self.get_logger().error(f'Stage 1 export failed: {error}', throttle_duration_sec=5.)
             return
         self.get_logger().info(f'Frozen Stage 1 submission saved to {self.submission}')
+        if self.upload_pool is not None:
+            self.start_upload()
 
     def image(self, message):
         if self.run_dir is None:
@@ -407,8 +470,16 @@ class Part1Recorder(Node):
             'robots': [self.robot_row(robot, now_ns) for robot in self.robots],
             'submission': str(self.submission) if self.submission else None,
         }
+        if not self.use_sim_time:
+            # Floating-point seconds lose nanoseconds on the hardware clock.
+            report['started_ns'] = self.started_ns
+        if self.edge_upload:
+            report['edge_upload'] = self.edge_upload
         content = json.dumps(report, indent=2, sort_keys=True)
-        (self.run_dir / 'timing_summary.json').write_text(content + '\n')
+        # Save may be polling the upload status from the control shell.
+        temporary = self.run_dir / '.timing_summary.tmp'
+        temporary.write_text(content + '\n')
+        temporary.replace(self.run_dir / 'timing_summary.json')
         if rclpy.ok():
             self.summary_pub.publish(String(data=content))
 
@@ -421,6 +492,9 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        if node.upload_pool is not None:
+            node.upload_pool.shutdown()
+            node.check_upload()
         node.write_summary()
         node.destroy_node()
         if rclpy.ok():

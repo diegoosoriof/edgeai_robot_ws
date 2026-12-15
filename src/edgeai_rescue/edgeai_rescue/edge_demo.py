@@ -3,14 +3,11 @@
 import argparse
 import json
 from pathlib import Path
-import re
-
-import numpy as np
-import yaml
 
 from .configuration import load_mission_config
 from .edge_coordinator import EdgeCoordinator, NavigationReport, NavigationStatus, RobotObservation
-from .geometry import OccupancyGrid, Pose2D
+from .edge_inputs import load_reference_map
+from .geometry import Pose2D
 from .instruction_interpreter import interpret_instruction
 from .mission_plan import target_catalog
 from .verification import LocalizedPose
@@ -25,24 +22,6 @@ def load_fixtures(workspace):
     arena = workspace / 'src/edgeai_robot_description'
     config = load_mission_config(rescue / 'config/mission.yaml', arena)
     return config, load_reference_map(rescue / 'maps/rescue_reference.yaml')
-
-
-def load_reference_map(map_path):
-    """Load the trinary PGM fixture without a ROS map server."""
-    metadata = yaml.safe_load(map_path.read_text())
-    image = (map_path.parent / metadata['image']).read_bytes()
-    # Read the 8-bit binary PGM format emitted by the reference map generator.
-    header = re.match(rb'P5\n([1-9][0-9]*) ([1-9][0-9]*)\n255\n', image)
-    if header is None or metadata.get('mode') != 'trinary':
-        raise ValueError('Expected the generated binary PGM and trinary map metadata')
-    width, height = map(int, header.groups())
-    pixels = np.frombuffer(image, dtype=np.uint8, offset=header.end()).reshape(height, width)
-    shades = pixels[::-1] / 255.  # Image starts at the top row, map at the bottom.
-    occupancy = shades if metadata['negate'] else 1. - shades
-    cells = np.full((height, width), -1, dtype=np.int8)
-    cells[occupancy < metadata['free_thresh']] = 0
-    cells[occupancy > metadata['occupied_thresh']] = 100
-    return OccupancyGrid(cells, metadata['resolution'], metadata['origin'])
 
 
 class MockRobotAdapter:

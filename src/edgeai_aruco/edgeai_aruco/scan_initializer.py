@@ -65,6 +65,12 @@ class ScanInitializer(Node):
 
     def on_map(self, grid):
         if grid.header.frame_id == self.map_frame and grid.info.resolution > 0:
+            if self.grid is None and self.min_known_area:
+                area = np.count_nonzero(np.asarray(grid.data) >= 0) * grid.info.resolution ** 2
+                if area < self.min_known_area:
+                    self.get_logger().warning(
+                        f'Map has {area:.2f} m² known, scan matching requires {self.min_known_area:.2f} m². '
+                        'For a smaller practice map, check min_localization_area.')
             self.grid = grid
 
     def update_stationary_pose(self):

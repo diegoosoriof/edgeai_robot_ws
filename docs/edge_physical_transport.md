@@ -1,5 +1,11 @@
 # Robot communication and hardware readiness
 
+The [Part 2 hardware runbook](../edge_node/PART2.md) covers the team SSH
+transport, robot-local Nav2 and Edge reservations. The organizer interface
+and Gazebo profiles below are separate. The team path uses a private Unix
+socket on Edge and no additional network listeners. Live command ownership,
+network timing and physical stop tests remain on-site checks.
+
 ## Interface decision
 
 The December 8 **Robot Deployment Guide**, sections 2–5, 7, and 9–10, describes the organizer-operated odometry receiver, robot command server, and approved read-only student package test. The **Final Competition Rulebook**, Stage 1 and Stage 2, requires robot poses in the shared map and Edge-side planning, assignment, commands, and monitoring. The workspace has a verified Gazebo transport. The local review establishes the following boundary between those systems.

@@ -4,6 +4,8 @@ src/edgeai_rescue/edgeai_rescue/edge_client.py
 src/edgeai_rescue/edgeai_rescue/edge_coordinator.py
 src/edgeai_rescue/edgeai_rescue/edge_demo.py
 src/edgeai_rescue/edgeai_rescue/edge_fleet.py
+src/edgeai_rescue/edgeai_rescue/edge_inputs.py
+src/edgeai_rescue/edgeai_rescue/edge_snapshot.py
 src/edgeai_rescue/edgeai_rescue/edge_wire.py
 src/edgeai_rescue/edgeai_rescue/executor.py
 src/edgeai_rescue/edgeai_rescue/geometry.py
@@ -14,6 +16,7 @@ src/edgeai_rescue/edgeai_rescue/mission_plan.py
 src/edgeai_rescue/edgeai_rescue/organizer_diagnostics.py
 src/edgeai_rescue/edgeai_rescue/scheduler.py
 src/edgeai_rescue/edgeai_rescue/stage1_handoff.py
+src/edgeai_rescue/edgeai_rescue/stage2_plan.py
 src/edgeai_rescue/edgeai_rescue/verification.py
 src/edgeai_rescue/config/mission.yaml
 src/edgeai_rescue/config/edge_footprint.yaml
@@ -26,3 +29,19 @@ src/edgeai_rescue/maps/rescue_reference.pgm
 src/edgeai_rescue/maps/rescue_reference.yaml
 src/edgeai_robot_description/config/rescue_robots.yaml
 src/edgeai_robot_description/config/rescue_targets.yaml
+src/edgeai_aruco/edgeai_aruco/__init__.py
+src/edgeai_aruco/edgeai_aruco/parked_edge.py
+src/edgeai_aruco/edgeai_aruco/stage1_export.py
+src/edgeai_aruco/edgeai_aruco/stage1_upload.py
+edge_node/README.md
+edge_node/PART2.md
+edge_node/requirements.txt
+edge_node/self_test.py
+edge_node/start.sh
+edge_node/station.py
+edge_node/part2.py
+edge_node/part2_results.py
+src/edgeai_rescue/edgeai_rescue/part2_link.py
+src/edgeai_rescue/edgeai_rescue/part2_dispatch.py
+src/edgeai_rescue/edgeai_rescue/reservation_clearance.py
+src/edgeai_rescue/edgeai_rescue/traffic.py

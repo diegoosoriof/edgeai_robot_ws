@@ -1,9 +1,9 @@
 # EdgeAI competition handover
 
-Part 1 and Part 2 run independently. Part 1 exports a map, targets and four
-robot poses. Edge can validate that bundle, but Part 2 still plans from a
-prepared arena. Part 3 supports one initial instruction in development; it
-does not yet update a running mission.
+The [Edge watcher](edge_node/README.md) combines the Part 1 map, targets and
+four robot poses, validates the submission and prepares Part 2 assignments.
+The [Part 2 console](edge_node/PART2.md) dispatches through the robot agents after an explicit start. Part 3 supports one initial instruction
+in development and still needs live updates.
 
 Use the [README](README.md) for setup and [transport runbook](docs/edge_physical_transport.md)
 for simulator profiles, evidence and organizer questions. The organizer's
@@ -19,7 +19,10 @@ starts. It projects calibrated observations into the map at the image
 timestamp and exports one position per target. The target catalog uses
 DICT_4X4_50, IDs 1–10 and a 160 mm black square.
 
-On hardware, each parked robot runs its own scan matcher and AMCL. The DDS
+On hardware, each parked robot runs its own scan matcher and AMCL. Start
+the [three parked workers](docs/part1_edge_setup.md#start-the-parked-robots-first)
+before Dopey explores. Each retrieves the verified map over SSH, sends
+stationary poses to Edge and waits without enabling navigation. The separate DDS
 relay distributes the common map and returns localization observations; it
 does not send motion commands. Each robot continues on its last map if the
 relay stops and can start independently from a saved map. Finish cancels
@@ -52,7 +55,9 @@ physical run, replace it with the measured transform to the organizer's frame;
 the validator does not require the transform to be present.
 
 For the real test, start the existing drivers and follow the
-[hardware setup](README.md#real-robots). Launch the
+[hardware setup](README.md#real-robots). Both Part 1 hardware scripts select
+Dopey as `robot1` on domain 3. Use the [automatic upload](docs/part1_edge_setup.md#automatic-upload-from-robot-1)
+for the single-robot exploration run. For the separate live relay, launch the
 [localizer on every parked robot](README.md#run-localization-on-each-robot)
 in its assigned domain before starting the explorer. Use measured frames
 and assigned domains. Run `./part1_control.sh --hardware preflight` before
@@ -80,8 +85,20 @@ Code: [launch](src/edgeai_robot_description/launch/part1.launch.py),
 
 ## Part 2: Allocate and execute rescues on Edge
 
-**Current:** The default launcher is the two-robot midterm FSM on a prepared
-map. Standalone Edge supports up to four simulated robots with Nav2 and AMCL.
+On Edge run `./edge_node/start.sh` before exploration. The
+[planner](src/edgeai_rescue/edgeai_rescue/stage2_plan.py) uses the frozen
+map to prepare goals and queues in `~/edgeai-stage1/runs/<run_id>/plan.json`.
+Review skipped tasks and flagged starts before any supervised motion test.
+
+Use the [four-robot hardware runbook](edge_node/PART2.md) for the Edge
+console and local agents. At the official start Edge recalculates the plan
+from live poses, sends Nav2 goals and grants route-specific reservations
+over the robot-initiated SSH sessions. A closed-loop rehearsal with four
+local Nav2 stacks, synthetic sensors and local SSH stand-ins completed
+S1 and C1. A separate simulated link loss stopped all three moving robots.
+Physical acceptance remains open.
+
+The default simulator launcher is the two-robot midterm FSM on a prepared map. Standalone Edge supports up to four simulated robots with Nav2 and AMCL.
 Use `mission_mode:=edge_bridge` for Edge-led execution, or `fleet` for
 the ROS-only traffic demo. Neither transport profile is a hardware adapter.
 
@@ -105,14 +122,13 @@ alone does not prove rescue. Stop Edge before stopping the simulator.
    run did not arm its full roster. Capture goal IDs, route permits,
    collision and costmap records, odometry and holds. Keep freshness and
    motion locks intact. The close-start split C1 stall also remains open.
-2. Generate tasks and reachable normal/cooperative slots from the validated
-   Part 1 bundle using its shared frame, map revision and retained poses.
-   Loading only the map YAML does not align targets or seed robots. Test
-   changed arenas and targets, unreachable targets, reuse and parallel work.
+2. Verify the generated approach poses against measured footprints and
+   on-site starts. Check route clearance on a changed practice map,
+   especially for robots visible in the frozen scan.
 3. Confirm the physical telemetry and motion contract, then validate command
    ownership, the local watchdog, feedback, cancel and stop with one robot,
-   two and four. Generate the pending `task_allocation.csv`,
-   `rescue_results.csv`, and `robots.csv`.
+   two and four. Confirm the draft columns in the generated
+   `task_allocation.csv`, `rescue_results.csv` and `robots.csv` with the organizers.
 
 Code: [Edge CLI](src/edgeai_rescue/edgeai_rescue/edge_client.py),
 [coordinator](src/edgeai_rescue/edgeai_rescue/edge_coordinator.py),
@@ -148,12 +164,12 @@ resetting the roster or completion history. Generate the required
 The December 8 organizer guide lists these assignments. Reconfirm them for
 the test slot:
 
-| Robot | ROS domain | Organizer Edge command port |
-|---|---:|---:|
-| Grumpy | 5 | 8767 |
-| Bashful | 0 | 8777 |
-| Dopey | 3 | 8787 |
-| Happy | 2 | 8797 |
+| Software ID | Robot | ROS domain | Organizer Edge command port |
+|---|---|---:|---:|
+| robot1 | Dopey | 3 | 8787 |
+| robot2 | Grumpy | 5 | 8767 |
+| robot3 | Bashful | 0 | 8777 |
+| robot4 | Happy | 2 | 8797 |
 
 The organizer's HTTP `POST /odom` feed contains robot-local odometry,
 not a shared map pose or ROS relay. The tunnel protocol documents PING and
