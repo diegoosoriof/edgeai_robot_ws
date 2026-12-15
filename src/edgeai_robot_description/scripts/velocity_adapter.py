@@ -38,15 +38,15 @@ class VelocityAdapter(Node):
         )
         self.timer = self.create_timer(0.05, self.control_loop)
 
-        self.get_logger().info('Velocity adapter ready')
+        self.get_logger().info('Velocity adapter ready II')
 
     @staticmethod
     def clamp(value, limit):
         return max(-limit, min(limit, value))
 
     def command_cb(self, msg):
-        v = float(msg.linear.x)
-        w = float(msg.angular.z)
+        v = float(msg.linear.x) * 10
+        w = float(msg.angular.z) * 10
 
         if not (math.isfinite(v) and math.isfinite(w)):
             self.v = 0.0
