@@ -19,6 +19,53 @@ from launch_ros.actions import LifecycleNode, Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
+# The robot's velocity_adapter multiplies /cmd_vel by 10 before its limits
+# (0.15 m/s, 1.0 rad/s, duty 0.15), so hardware Nav2 speeds are real speeds / 10.
+# Time windows that project the commanded velocity ahead are scaled up to match,
+# with margin. Tuned on Dopey on 2026-12-15 with SLAM and Nav2 running on the robot.
+HARDWARE_VELOCITY_SCALE = 10.0
+HARDWARE_TIME_SCALE = 12.0
+HARDWARE_NAVIGATION = {
+    'controller_server': {
+        'controller_frequency': 10.0,
+        'FollowPath': {
+            'desired_linear_vel': 0.14 / HARDWARE_VELOCITY_SCALE,
+            'rotate_to_heading_angular_vel': 0.8 / HARDWARE_VELOCITY_SCALE,
+            # Wide: the controller limits turning around the measured (unscaled) odometry rate.
+            'max_angular_accel': 10.0,
+            # Below about 0.04 duty the wheels do not move.
+            'regulated_linear_scaling_min_speed': 0.06 / HARDWARE_VELOCITY_SCALE,
+            'min_approach_linear_velocity': 0.06 / HARDWARE_VELOCITY_SCALE,
+            'approach_velocity_scaling_dist': 0.3,
+            'use_cost_regulated_linear_velocity_scaling': False,
+            'max_allowed_time_to_collision_up_to_carrot': 1.0 * HARDWARE_TIME_SCALE,
+        },
+    },
+    'velocity_smoother': {
+        'max_velocity': [0.14 / HARDWARE_VELOCITY_SCALE, 0.0, 0.8 / HARDWARE_VELOCITY_SCALE],
+        'min_velocity': [-0.14 / HARDWARE_VELOCITY_SCALE, 0.0, -0.8 / HARDWARE_VELOCITY_SCALE],
+        'max_accel': [1.0 / HARDWARE_VELOCITY_SCALE, 0.0, 5.0 / HARDWARE_VELOCITY_SCALE],
+        'max_decel': [-1.0 / HARDWARE_VELOCITY_SCALE, 0.0, -5.0 / HARDWARE_VELOCITY_SCALE],
+    },
+    'collision_monitor': {'FootprintApproach': {'time_before_collision': 1.2 * HARDWARE_TIME_SCALE}},
+    'behavior_server': {'max_rotational_vel': 0.8 / HARDWARE_VELOCITY_SCALE,
+                        'min_rotational_vel': 0.6 / HARDWARE_VELOCITY_SCALE,
+                        'simulate_ahead_time': 2.0 * HARDWARE_TIME_SCALE},
+}
+
+
+def merge_settings(settings, overrides):
+    for name, values in overrides.items():
+        pending = [(settings[name]['ros__parameters'], values)]
+        while pending:
+            target, source = pending.pop()
+            for key, value in source.items():
+                if isinstance(value, dict):
+                    pending.append((target[key], value))
+                else:
+                    target[key] = value
+
+
 def hardware_fleet(path, count):
     if not path and count == 1:
         return []
@@ -64,10 +111,7 @@ def navigation_config(source, clock, frames, topics):
                     section[key] = replacements[value]
         params.update(clock)
     if replacements:
-        settings['controller_server']['ros__parameters']['FollowPath'].update(
-            desired_linear_vel=0.2, rotate_to_heading_angular_vel=0.6)
-        settings['velocity_smoother']['ros__parameters'].update(
-            max_velocity=[0.2, 0.0, 0.6], min_velocity=[-0.15, 0.0, -0.6])
+        merge_settings(settings, HARDWARE_NAVIGATION)
     with NamedTemporaryFile(mode='w', prefix='edgeai-part1-nav2-', suffix='.yaml', delete=False) as config:
         yaml.safe_dump(settings, config)
     return Path(config.name)
